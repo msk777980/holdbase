@@ -2,7 +2,7 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "study-assistant-bot",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-23",
+  "compatibility_date": "2026-12-17",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "upload_source_maps": true,
