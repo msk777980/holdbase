@@ -1,0 +1,60 @@
+name: Register Telegram Webhook and Verify Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: "Deployed Cloudflare Worker base URL"
+        required: true
+        type: string
+        default: "https://study-assistant-bot.mrmki1200-pl-me.workers.dev"
+
+jobs:
+  verify-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Worker health & unauthenticated rejection
+        env:
+          WORKER_URL: ${{ github.event.inputs.worker_url }}
+        run: |
+          echo "--- Checking /health ---"
+          curl -fsS "${WORKER_URL}/health"
+          echo ""
+          echo "--- Checking webhook rejects unauthenticated POST ---"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${WORKER_URL}/telegram/webhook" -H "Content-Type: application/json" -d '{"update_id":1}')
+          echo "Unauthenticated webhook HTTP status: ${STATUS}"
+          test "${STATUS}" = "401"
+          echo "--- Checking internal callback rejects unauthenticated POST ---"
+          CB_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${WORKER_URL}/internal/upload-callback" -H "Content-Type: application/json" -d '{"job_id":"x","status":"failed"}')
+          echo "Unauthenticated callback HTTP status: ${CB_STATUS}"
+          test "${CB_STATUS}" = "401"
+
+      - name: Synchronize Telegram Webhook and Bot Commands via Worker HMAC
+        env:
+          WORKER_URL: ${{ github.event.inputs.worker_url }}
+          UPLOAD_CALLBACK_SECRET: ${{ secrets.UPLOAD_CALLBACK_SECRET }}
+        run: |
+          node -e '
+          const crypto = require("node:crypto");
+          (async () => {
+            const url = process.env.WORKER_URL.replace(/\/$/, "") + "/internal/admin/sync-telegram";
+            const body = JSON.stringify({ action: "sync" });
+            const ts = Math.floor(Date.now() / 1000);
+            const sig = crypto.createHmac("sha256", process.env.UPLOAD_CALLBACK_SECRET).update(ts + "." + body).digest("hex");
+            const res = await fetch(url, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Callback-Timestamp": String(ts),
+                "X-Callback-Signature": "sha256=" + sig
+              },
+              body
+            });
+            const json = await res.json();
+            console.log(JSON.stringify(json, null, 2));
+            if (!res.ok || !json.ok || !json.webhookSet) {
+              process.exit(1);
+            }
+          })();
+          '

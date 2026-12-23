@@ -1,0 +1,40 @@
+name: Process Study Material Upload
+
+on:
+  repository_dispatch:
+    types: [telegram_material_upload]
+  workflow_dispatch:
+    inputs:
+      payload_json:
+        description: "JSON payload matching client_payload structure (for controlled testing)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: materials-upload-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  upload-material:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download from Telegram, verify SHA-256, commit, and sync D1
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          UPLOAD_CALLBACK_SECRET: ${{ secrets.UPLOAD_CALLBACK_SECRET }}
+        run: node .github/scripts/process-upload.mjs

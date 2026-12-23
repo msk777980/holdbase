@@ -1,0 +1,25 @@
+{
+  "name": "study-assistant-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Production-grade Persian Telegram Study Assistant on Cloudflare Workers, D1, and GitHub Actions",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "build:dry-run": "wrangler deploy --dry-run --outdir dist",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply study-assistant-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply study-assistant-db --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

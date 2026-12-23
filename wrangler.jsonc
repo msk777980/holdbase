@@ -1,0 +1,53 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "study-assistant-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "study-assistant-db",
+      "database_id": "5e3b81ce-6731-452e-9e32-9bccead423b9",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "vars": {
+    "GITHUB_OWNER": "msk777980",
+    "GITHUB_REPO": "holdbase",
+    "GITHUB_BRANCH": "main",
+    "DEFAULT_TIMEZONE": "Asia/Tehran",
+    "DEFAULT_LANGUAGE": "fa",
+    "MAX_TELEGRAM_DOWNLOAD_BYTES": "20971520",
+    "ENABLE_WORKERS_AI": "true",
+    "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+  },
+  "secrets": {
+    "required": [
+      "TELEGRAM_BOT_TOKEN",
+      "TELEGRAM_WEBHOOK_SECRET",
+      "GITHUB_DISPATCH_TOKEN",
+      "UPLOAD_CALLBACK_SECRET"
+    ]
+  }
+}
