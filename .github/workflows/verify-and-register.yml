@@ -7,7 +7,7 @@ on:
         description: "Deployed Cloudflare Worker base URL"
         required: true
         type: string
-        default: "https://study-assistant-bot.mrmki1200-pl-me.workers.dev"
+        default: "https://study-assistant-bot.mrmki1300.workers.dev"
 
 jobs:
   verify-and-sync:

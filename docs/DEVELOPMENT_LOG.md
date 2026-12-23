@@ -3,9 +3,10 @@
 ## ۱. ممیزی اولیه (Pre-Implementation Audit)
 
 - **محیط کاری محلی:** پوشه پروژه در ابتدا کاملاً خالی بود. Node.js `v24.22.2` و npm `11.19.1` و Git `2.54.0` در دسترس بودند.
-- **زیرساخت Cloudflare (اکانت `ae982c2d1f2c95f39c74ce5e78ddf5a5`):**
-  - پروژه Pages موجود (`golden-grove-5632-f6322f8f`) متصل به D1 `amber-otter-13d6-db` و KV شناسایی شد و **بدون هیچ تغییری دست‌نخورده باقی ماند**.
-  - دیتابیس D1 جدید و اختصاصی `study-assistant-db` (`5e3b81ce-6731-452e-9e32-9bccead423b9`) در منطقه `WEUR` ایجاد شد.
+- **زیرساخت Cloudflare (اکانت فعال تولید `1f6636976516d45c5c6e7aaa396fe736` — `mrmki1300`):**
+  - انتقال به اکانت سالم پس از شناسایی محدودیت HTTP `Error 1101` (`scriptName: __unknown__`) در لایه `workers.dev` اکانت قبلی (`ae982c2d1f2c95f39c74ce5e78ddf5a5`).
+  - سه KV Namespace موجود در اکانت جدید (`181e5ec44924458b9c9304084950d50b`، `4190cb36c55948e4aaff68d3b3603e7c`، `e780446b1b02425294d07dcbd350b076`) **بدون هیچ تغییری دست‌نخورده باقی ماندند**.
+  - دیتابیس D1 اختصاصی `study-assistant-db` (`01cfa828-b794-41cc-a0df-58f2d4a34cc4`) در منطقه `WEUR` ایجاد و با اسکیمای پروژه مهاجرت داده شد.
 - **زیرساخت GitHub:**
   - با بررسی PAT ارائه‌شده مشخص شد توکن متعلق به حساب `msk777980` با دسترسی مستقیم به مخزن خالی `msk777980/holdbase` است.
   - مخزن `msk777980/holdbase` به عنوان مخزن اصلی کد، ورک‌فلو و پوشه `materials/` انتخاب شد.
@@ -23,33 +24,32 @@
 
 ## ۳. وضعیت استقرار و تست‌های نهایی
 
-### موارد مستقر و تأییدشده (Verified)
+### موارد مستقر و تأییدشده در محیط تولید (Verified Live)
 
-- **بررسی و تست‌های محلی (پس از همگام‌سازی نهایی `compatibility_date: "2026-12-17"`):**
+- **بررسی و تست‌های محلی (روی `wrangler.jsonc` و نسخه نهایی):**
   - `npm run types` (`wrangler types`)، `npm run typecheck` (`tsc --noEmit`) و `npm run build:dry-run` (`241.34 KiB / gzip: 47.44 KiB`) بدون خطا اجرا شدند.
-  - `npm test` (`vitest run` v5.1.2 درون `@cloudflare/vitest-plugin` / `workerd`): هر ۸ فایل تست و هر ۲۹ تست با موفقیت پاس شدند.
-  - اسکن محرمانگی کل مخزن (`src/`, `migrations/`, `tests/`, `docs/`, `.github/`, `materials/`): `0` مورد افشای کلید یا سکرت.
-- **دیتابیس Cloudflare D1 (`study-assistant-db` — `5e3b81ce-6731-452e-9e32-9bccead423b9`، منطقه `WEUR`):**
-  - مهاجرت `0001_initial_schema.sql` با موفقیت ثبت شده است (`applied_at: 2026-12-23 17:44:17`).
-  - وجود جداول کاربردی و ایندکس‌ها در اجرای مستقیم کوئری SQL تأیید شد (۱۵ جدول اصلی برنامه به همراه `d1_migrations`، `_cf_KV` و `sqlite_sequence`، و ۱۷ ایندکس سفارشی؛ تعداد ردیف‌ها پیش از راه‌اندازی گروه برابر `0` است).
-- **Cloudflare Worker (`study-assistant-bot`) و Cron Trigger:**
-  - نسخه فعال (`version_id`: `74c47b2f-fbfa-49cf-87b8-1ff6c47906b6`، `etag`: `c8657dd48d5116301ab2a63d3c4ce3a131edf2b66887fcc83f8db2f617731d51`، `compatibility_date`: `2026-12-17`، فلگ `nodejs_compat`) با بایندینگ‌های `DB` و `AI`، هشت متغیر محیطی، چهار سکرت رمزگذاری‌شده (`TELEGRAM_BOT_TOKEN`، `TELEGRAM_WEBHOOK_SECRET`، `GITHUB_DISPATCH_TOKEN`، `UPLOAD_CALLBACK_SECRET`) و کران `* * * * *` مستقر است.
-  - اجرای واقعی Cron Trigger در محیط تولید Cloudflare Workers Observability تأیید شد (`outcome: "ok"`، ثبت پیام `"Scheduled reminder sweep completed"` هر دقیقه با زمان CPU بین ۳ تا ۸ میلی‌ثانیه و اجرای کوئری روی D1 در `WEUR` / `AMS`).
-- **مخزن و پایپ‌لاین GitHub Actions (`msk777980/holdbase`):**
-  - سکرت‌های `TELEGRAM_BOT_TOKEN` و `UPLOAD_CALLBACK_SECRET` در مخزن `msk777980/holdbase` ثبت شده‌اند.
-  - از طریق رانر GitHub Actions (`ubuntu-26.04`)، متد `getMe` تلگرام ربات `@lazygoombabot` (شناسه `8905822976`) را تأیید کرد و وضعیت فعلی وب‌هوک خالی است (`url: ""`، `pending_update_count: 0`).
-  - تست کنترل‌شده `repository_dispatch` (`event_type: "telegram_material_upload"`) روی ورک‌فلو `.github/workflows/upload-material.yml` (اجرای `51407656733`) با کد `204` ارسال شد، ورک‌فلو روی Node `22.24.0` اجرا گردید، اسکریپت `.github/scripts/process-upload.mjs` با توکن واقعی ربات به `api.telegram.org/bot.../getFile` متصل شد و روی `file_id` مصنوعی با خطای کنترل‌شده `Telegram getFile failed: Bad Request: invalid file_id` بدون ایجاد تغییر یا فایل جعلی در `materials/` متوقف شد.
+  - `npm test` (`vitest run` v5.1.2 درون `@cloudflare/vitest-plugin` / `workerd`): هر ۸ فایل تست و هر ۲۹ تست (از جمله تست‌های اعتبارسنجی وب‌هوک، پارسر فارسی و تقویم جلالی، یادآوری ۷۲/۲۴ ساعته در کرون و پایپ‌لاین آپلود بدون انتقال بایت فایل) با موفقیت پاس شدند.
+  - اسکن محرمانگی کل مخزن (`src/`، `migrations/`، `tests/`، `docs/`، `.github/`، `README.md`، `wrangler.jsonc`، `package.json`): `0` مورد افشای کلید یا سکرت.
+- **دیتابیس Cloudflare D1 (`study-assistant-db` — `01cfa828-b794-41cc-a0df-58f2d4a34cc4`، منطقه `WEUR`):**
+  - مهاجرت `0001_initial_schema.sql` با موفقیت ثبت شده است (`applied_at: 2026-12-23 19:35:08`).
+  - وجود کل ساختار دیتابیس در کوئری مستقیم SQL تأیید شد (۱۵ جدول اصلی برنامه به همراه `d1_migrations`، `_cf_KV` و `sqlite_sequence`، و ۳۱ ردیف ایندکس شامل ۱۷ ایندکس سفارشی) و هیچ کلید موقت استقرار (`_deploy_*`) در `bot_config` باقی نمانده است.
+- **Cloudflare Worker (`study-assistant-bot`) روی `https://study-assistant-bot.mrmki1300.workers.dev`:**
+  - نسخه فعال (`version_id`: `c83efc1e-57d0-4ca4-a28a-825bb5ea2c44`، `etag`: `4fb80ca07bc6cde95cbd72e53c4080437e886c63c424ce3774df48400dded7d0`، `compatibility_date`: `2026-12-17`، فلگ `nodejs_compat`، هندلرها: `fetch` و `scheduled`) با بایندینگ‌های `DB` و `AI`، هشت متغیر محیطی، چهار سکرت رمزگذاری‌شده (`TELEGRAM_BOT_TOKEN`، `TELEGRAM_WEBHOOK_SECRET`، `GITHUB_DISPATCH_TOKEN`، `UPLOAD_CALLBACK_SECRET`)، قابلیت Workers Observability (`logs` با نرخ ۱۰۰٪ و `traces` با نرخ ۱۰٪) و کران `* * * * *` مستقر و روی زیردامنه `workers.dev` فعال است.
+  - کران `* * * * *` با موفقیت ثبت شده است (`created_on: 2026-12-23T20:21:13.623539Z`) و طبق مستندات Cloudflare انتشار تغییرات کران جدید روی شبکه جهانی تا حدود ۱۵ دقیقه زمان می‌برد؛ عملکرد کامل `scheduled` و `processDueReminders` در تست Runtime روی `workerd` تأیید شده است.
+- **راه‌اندازی و تأیید زنده تلگرام + گیت‌هاب اکشنز (`.github/workflows/verify-and-register.yml` — اجرای `51429789549`):**
+  - `GET https://study-assistant-bot.mrmki1300.workers.dev/health`: پاسخ `HTTP/2 200` (`{"ok":true,"service":"study-assistant-bot","status":"healthy"}`، `cf-ray: a6ea14a5a8bd5108-MSP`).
+  - `POST /telegram/webhook` (بدون توکن وب‌هوک): پاسخ `401 Unauthorized`.
+  - `POST /internal/upload-callback` (بدون امضای HMAC-SHA256): پاسخ `401 Unauthorized`.
+  - `POST /internal/admin/sync-telegram` (با امضای HMAC-SHA256): پاسخ `200 OK`، تایید هویت ربات `@lazygoombabot` (شناسه `8905822976`)، ثبت منوی دستورات فارسی (`commandsSet: true`) و ثبت وب‌هوک (`webhookSet: true`) روی `https://study-assistant-bot.mrmki1300.workers.dev/telegram/webhook`.
+  - در Workers Observability، تحویل واقعی درخواست تلگرام روی `/telegram/webhook` با وضعیت `200` و `outcome: "ok"` و ثبت کاربر/آپدیت در جداول D1 (`processed_updates` و `users`) و `bot_username` در `bot_config` مشاهده شد.
 
-### مانع خارجی کشف‌شده در لایه مسیریابی HTTP روی `workers.dev`
+### یادداشت انتقال از اکانت قبلی (History)
 
-- در تست‌های HTTP از رانر GitHub Actions علیه `https://study-assistant-bot.mrmki1200-pl-me.workers.dev/health` (اجراهای `51406389145` با `cf-ray: a6e96950fd19f042-DFW` و `51407213539` با `cf-ray: a6e96f4b59ce45e0-DFW`) و آدرس پیش‌نمایش نسخه (`74c47b2f-study-assistant-bot.mrmki1200-pl-me.workers.dev/health`، `cf-ray: a6e96d65f8471705-EWR`) پاسخ `HTTP/2 500` با بدنه `error code: 1101` دریافت شد.
-- برای تفکیک قطعی علت، دو تست کنترل‌شده انجام شد:
-  1. درخواست به دامنه ناموجود `https://nonexistent-check-404.mrmki1200-pl-me.workers.dev/` پاسخ طبیعی `HTTP/2 404` با `error code: 1042` (`cf-ray: a6e96d669839177e-IAD`) برگرداند (یعنی DNS و مسیریابی پایه زیردامنه فعال است).
-  2. استقرار یک Worker موقت تک‌خطی و کاملاً خالی (`diag-hello-check` با یک `return new Response("OK-DIAG")` و بدون هیچ بایندینگی) نیز فوراً `HTTP/2 500` و `error code: 1101` (`cf-ray: a6e96f4a8b5d71f9-DFW`) داد و در Workers Observability **صفر** رویداد `fetch` ثبت شد، در حالی که GraphQL `workersInvocationsAdaptive` مقدار `scriptName: "__unknown__"` و `status: "scriptThrewException"` را ثبت کرد (سپس Worker موقت `diag-hello-check` حذف شد).
-- **نتیجه‌گیری فنی:** خطای `1101` روی درخواست‌های HTTP از سطح پلتفرم/اکانت Cloudflare پیش از اجرای کد جاوااسکریپت رخ می‌دهد (در حالی که همان Worker در `scheduled` Cron با `outcome: "ok"` بدون مشکل اجرا می‌شود). به همین دلیل، وب‌هوک تلگرام عمداً روی نشانی دچار خطای `500` قفل نشد تا آپدیت‌های گروه از دست نروند.
+- در استقرار اولیه روی اکانت قبلی (`ae982c2d1f2c95f39c74ce5e78ddf5a5` / `mrmki1200-pl-me.workers.dev`)، تمام درخواست‌های HTTP روی لایه پلتفرم Cloudflare حتی برای اسکریپت خالی به خطای `HTTP/2 500` (`error code: 1101`، `scriptName: "__unknown__"`) می‌خوردند. با انتقال زیرساخت به اکانت جدید `1f6636976516d45c5c6e7aaa396fe736` (`mrmki1300`) مشکل `1101` به کلی برطرف و ربات با موفقیت راه‌اندازی شد.
 
-### مراحل تکمیل نهایی توسط مالک اکانت
+### اقدامات باقی‌مانده در گروه تلگرام و توصیه‌های امنیتی
 
-1. **رفع خطای `1101` در لایه HTTP Cloudflare:** ثبت تیکت پشتیبانی Cloudflare با کدهای `cf-ray` بالا (`scriptName: __unknown__` و خطای `1101` حتی روی اسکریپت Hello World)، یا اتصال یک Custom Domain روی دامنه شخصی در Cloudflare، یا استقرار Worker روی یک اکانت جدید/بدون محدودیت Cloudflare (با همین مخزن و ران کردن `npm run db:migrate:remote` و `npx wrangler deploy`).
-2. **ثبت خودکار وب‌هوک و دستورات تلگرام:** پس از آنکه آدرس Worker روی `/health` پاسخ `200` بدهد، ورک‌فلو `.github/workflows/verify-and-register.yml` را با `worker_url` سالم اجرا کنید تا وب‌هوک (`TELEGRAM_WEBHOOK_SECRET`) و منوی دستورات فارسی در تلگرام ثبت شوند.
-3. **راه‌اندازی گروه و چرخش کلیدها (امنیت):** در گروه دانشگاه دستور `/setup` را اجرا کنید، تنظیم Privacy Mode ربات (`@BotFather` -> `/setprivacy` -> `Disable` در صورت نیاز به خواندن پیام‌های عادی بدون ریپلای/منشن) را در نظر بگیرید، و حتماً توکن ربات تلگرام و PAT گیت‌هاب را پس از پایان این گفتگو **Rotate / Revoke** کرده و مقادیر جدید را در Secrets کلادفلر و گیت‌هاب قرار دهید.
+1. **راه‌اندازی در گروه درسی دانشگاه:** ربات `@lazygoombabot` را به گروه تلگرام کلاس اضافه کنید و ادمین گروه دستور `/setup` را ارسال کند تا گروه و لیست مدیران به‌صورت خودکار در D1 ثبت شوند.
+2. **تنظیم Privacy Mode در `@BotFather`:** در حالت پیش‌فرض تلگرام (`Privacy Mode: Enabled`)، ربات در گروه فقط دستورات (`/start`, `/today`, ...)، پیام‌های دارای `@lazygoombabot`، ریپلای به ربات و فایل‌های دارای کپشن را دریافت می‌کند. اگر می‌خواهید ربات پیام‌های محاوره‌ای بدون منشن/ریپلای را هم بخواند، از `@BotFather` مسیر `/setprivacy` -> انتخاب `@lazygoombabot` -> `Disable` را بزنید.
+3. **تست یک آپلود واقعی فایل در گروه:** پس از `/setup` و افزودن حداقل یک درس، یک فایل PDF یا عکس با کپشن مربوط به درس در گروه ارسال کنید تا چرخه کامل `repository_dispatch` -> `.github/workflows/upload-material.yml` -> commit در `materials/` -> کال‌بک D1 -> پیام تأیید با لینک واقعی GitHub در گروه آزمایش شود.
+4. **چرخش کلیدها (Security Rotation):** با توجه به ارسال `TELEGRAM_BOT_TOKEN` و `GITHUB_DISPATCH_TOKEN` در متن گفتگو، حتماً پس از پایان راه‌اندازی هر دو توکن را در `@BotFather` (`/revoke`) و تنظیمات GitHub PAT جایگزین کرده و مقادیر جدید را در Secrets کلادفلر و مخزن `msk777980/holdbase` به‌روزرسانی کنید.
