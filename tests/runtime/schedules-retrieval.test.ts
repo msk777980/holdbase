@@ -16,7 +16,7 @@ function webhookRequest(body: unknown): Request {
 describe("Class schedules, admin management, grounded retrieval, and class reminders", () => {
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM reminder_deliveries; DELETE FROM reminders; DELETE FROM assignments; DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM class_schedules; DELETE FROM courses; DELETE FROM professors; DELETE FROM group_members; DELETE FROM groups; DELETE FROM users; DELETE FROM bot_config;",
+      "DELETE FROM reminder_deliveries; DELETE FROM reminders; DELETE FROM assignments; DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM class_schedules; DELETE FROM courses; DELETE FROM professors; DELETE FROM workspace_members; DELETE FROM academic_sections; DELETE FROM group_members; DELETE FROM groups; DELETE FROM workspaces; DELETE FROM users; DELETE FROM bot_config;",
     );
     const now = new Date().toISOString();
     await env.DB.prepare(

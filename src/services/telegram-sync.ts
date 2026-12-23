@@ -18,6 +18,7 @@ const BOT_COMMANDS = [
   { command: "materials", description: "جست‌وجو و مشاهده جزوه‌های گیت‌هاب" },
   { command: "upload", description: "ارسال جزوه یا فایل درسی به گیت‌هاب" },
   { command: "ask", description: "پرسش طبیعی از دستیار آموزشی" },
+  { command: "settings", description: "تنظیم گروه کلاسی و یادآور خصوصی" },
   { command: "cancel", description: "لغو عملیات جاری یا تکلیف" },
   { command: "setup", description: "فعال‌سازی گروه درسی توسط مدیر" },
   { command: "admin", description: "پنل مدیریت گروه و برنامه کلاسی" },
@@ -88,7 +89,15 @@ export async function handleSyncTelegramRequest(
 
   return Response.json({
     ok: Boolean(me && setWhJson.ok),
-    bot: me ? { id: me.id, username: me.username, first_name: me.first_name } : null,
+    bot: me
+      ? {
+          id: me.id,
+          username: me.username,
+          first_name: me.first_name,
+          can_join_groups: me.can_join_groups ?? null,
+          can_read_all_group_messages: me.can_read_all_group_messages ?? null,
+        }
+      : null,
     commandsSet,
     webhookSet: setWhJson.ok,
     webhookDescription: setWhJson.description ?? null,

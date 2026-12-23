@@ -68,8 +68,10 @@ export function normalizePersianText(input: string): string {
     }
     if (ch === "ي" || ch === "ى") {
       out += "ی";
-    } else if (ch === "ك") {
+    } else if (ch === "ك" || ch === "ڪ") {
       out += "ک";
+    } else if (ch === "ګ") {
+      out += "گ";
     } else if (ch === "ة") {
       out += "ه";
     } else if (ch === "\u200c" || ch === "\u200f" || ch === "\u200e") {
@@ -82,6 +84,98 @@ export function normalizePersianText(input: string): string {
     .replace(/[\u064b-\u065f\u0670]/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Strip ZWNJ and surrounding punctuation/whitespace to check exact natural triggers cleanly.
+ */
+export function normalizeExactTriggerText(input: string): string {
+  return normalizePersianText(input.replace(/[\u200c\u200d\u200e\u200f]/g, ""))
+    .replace(/^[!؟?.,،؛:\-()[\]«»"'`\s]+|[!؟?.,،؛:\-()[\]«»"'`\s]+$/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function isStartTriggerWord(rawText: string): boolean {
+  const cleaned = normalizeExactTriggerText(rawText);
+  return cleaned === "گومبا";
+}
+
+export function isCancelTriggerWord(rawText: string): boolean {
+  const cleaned = normalizeExactTriggerText(rawText);
+  return cleaned === "لغو" || cleaned === "انصراف" || cleaned === "کنسل";
+}
+
+export function isBackTriggerWord(rawText: string): boolean {
+  const cleaned = normalizeExactTriggerText(rawText);
+  return cleaned === "بازگشت" || cleaned === "برگشت" || cleaned === "قبلی";
+}
+
+/**
+ * Parse flexible time strings such as "10:30", "۱۰:۳۰", "10.30", "10-30", "ساعت ۸ و نیم", "14".
+ */
+export function parseFlexibleTime(
+  rawText: string,
+): { ok: true; hhmm: string; minutesOfDay: number } | { ok: false; reasonFa: string } {
+  const norm = normalizePersianText(rawText)
+    .replace(/^ساعت\s*/g, "")
+    .replace(/نیم/g, "30")
+    .trim();
+
+  if (!norm) {
+    return {
+      ok: false,
+      reasonFa: "❌ زمان وارد نشده است. لطفاً ساعتی مثل «۱۰:۳۰» یا «10:30» وارد کنید.",
+    };
+  }
+
+  // Matches "10:30", "10.30", "10-30", "10،30", "10 30", optionally with صبح/ظهر/عصر/شب
+  const match = norm.match(
+    /^(\d{1,2})\s*(?:[:.\-،\s]|و)\s*(\d{1,2})\s*(صبح|ظهر|عصر|شب|بعدازظهر|بعد از ظهر)?$/,
+  );
+  if (match) {
+    let hour = Number.parseInt(match[1], 10);
+    const minute = Number.parseInt(match[2], 10);
+    const mer = match[3];
+    if (mer && (mer === "عصر" || mer === "شب" || mer.includes("بعد")) && hour < 12) {
+      hour += 12;
+    } else if (mer === "ظهر" && hour < 11) {
+      hour += 12;
+    }
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      return {
+        ok: false,
+        reasonFa: "❌ ساعت یا دقیقه معتبر نیست (ساعت باید بین ۰ تا ۲۳ و دقیقه بین ۰ تا ۵۹ باشد). مثال: «۱۰:۳۰».",
+      };
+    }
+    const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    return { ok: true, hhmm, minutesOfDay: hour * 60 + minute };
+  }
+
+  // Single hour like "8" or "۱۰" or "۸ صبح" or "۴ عصر"
+  const hourOnly = norm.match(/^(\d{1,2})\s*(صبح|ظهر|عصر|شب|بعدازظهر|بعد از ظهر)?$/);
+  if (hourOnly) {
+    let hour = Number.parseInt(hourOnly[1], 10);
+    const mer = hourOnly[2];
+    if (mer && (mer === "عصر" || mer === "شب" || mer.includes("بعد")) && hour < 12) {
+      hour += 12;
+    } else if (mer === "ظهر" && hour < 11) {
+      hour += 12;
+    }
+    if (hour < 0 || hour > 23) {
+      return {
+        ok: false,
+        reasonFa: "❌ ساعت باید بین ۰ تا ۲۳ باشد. مثال: «۰۸:۰۰» یا «۱۰:۳۰».",
+      };
+    }
+    const hhmm = `${String(hour).padStart(2, "0")}:00`;
+    return { ok: true, hhmm, minutesOfDay: hour * 60 };
+  }
+
+  return {
+    ok: false,
+    reasonFa: "❌ فرمت ساعت متوجه نشدم. لطفاً مثل «۱۰:۳۰»، «10:30» یا «10.30» بنویسید.",
+  };
 }
 
 export function normalizeLookupKey(input: string): string {

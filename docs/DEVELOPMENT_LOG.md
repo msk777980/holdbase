@@ -53,3 +53,62 @@
 2. **تنظیم Privacy Mode در `@BotFather`:** در حالت پیش‌فرض تلگرام (`Privacy Mode: Enabled`)، ربات در گروه فقط دستورات (`/start`, `/today`, ...)، پیام‌های دارای `@lazygoombabot`، ریپلای به ربات و فایل‌های دارای کپشن را دریافت می‌کند. اگر می‌خواهید ربات پیام‌های محاوره‌ای بدون منشن/ریپلای را هم بخواند، از `@BotFather` مسیر `/setprivacy` -> انتخاب `@lazygoombabot` -> `Disable` را بزنید.
 3. **تست یک آپلود واقعی فایل در گروه:** پس از `/setup` و افزودن حداقل یک درس، یک فایل PDF یا عکس با کپشن مربوط به درس در گروه ارسال کنید تا چرخه کامل `repository_dispatch` -> `.github/workflows/upload-material.yml` -> commit در `materials/` -> کال‌بک D1 -> پیام تأیید با لینک واقعی GitHub در گروه آزمایش شود.
 4. **چرخش کلیدها (Security Rotation):** با توجه به ارسال `TELEGRAM_BOT_TOKEN` و `GITHUB_DISPATCH_TOKEN` در متن گفتگو، حتماً پس از پایان راه‌اندازی هر دو توکن را در `@BotFather` (`/revoke`) و تنظیمات GitHub PAT جایگزین کرده و مقادیر جدید را در Secrets کلادفلر و مخزن `msk777980/holdbase` به‌روزرسانی کنید.
+
+
+---
+
+## فاز ۲: بازطراحی تجربه کاربری (UX)، ویزاردهای مکالمه‌ای، دسترسی خصوصی و پشتیبانی چندبخشی (گروه ۱ و گروه ۲)
+
+### ۱. ریشه‌یابی مشکلات کشف‌شده در ممیزی کد و استقرار قبلی
+
+1. **وابستگی دسترسی خصوصی به عضویت گروه (`auth.ts` و اسکیمای اولیه):** پیش‌تر درخواست‌های چت خصوصی برای کاربرانی که در `group_members` تایید نشده بودند مسدود می‌شد و جدول‌های اصلی نیازمند `chat_id` اجباری متصل به `groups` بودند؛ در نتیجه پیکربندی پیش‌ازگروه یا استفاده مستقل در پی‌وی ممکن نبود.
+2. **علت خاموش ماندن هنگام ثبت درس در گروه (`study-handlers.ts`):** شرط `(isReplyToBot || auth.isPrivateChat || mentionsBot)` باعث می‌شد پاسخ‌های متنی عادی در گروه زمانی که یک مکالمه چندمرحله‌ای فعال است اصلاً به هندلر ویزارد نرسد و به‌صورت ساکت نادیده گرفته شود. علاوه بر این، وضعیت مکالمه پیش از اطمینان از ذخیره D1 پاک می‌شد و بازخوانی واقعی برای تایید نهایی وجود نداشت.
+3. **شکاف‌های تطبیق زبان طبیعی فارسی (`persian-parser.ts`):** عبارت‌های جمع مانند «تکالیف»، «جزوات»، «تمرینات»، «امتحانات»، «داریم» و همچنین ساختارهای فعل‌پایانی مانند «درس جدید اضافه کنم» در الگوها پوشش داده نشده بودند.
+4. **نبود مدل بخش تحصیلی و ردیابی تحویل خصوصی:** تمام دانشجویان گروه در یک گروه واحد در نظر گرفته می‌شدند و جدول‌ها فیلدهای `private_chat_id`، `dm_notifications_enabled`، `dm_blocked` یا نگاشت بخش هدف (`g1` / `g2` / `all`) را نداشتند.
+
+### ۲. خلاصه تغییرات معماری و پایگاه داده
+
+- **مهاجرت نسخه‌بندی‌شده [`migrations/0002_ux_sections_workspaces.sql`](../migrations/0002_ux_sections_workspaces.sql):**
+  - افزودن جداول `workspaces`، `academic_sections` (با بخش‌های پیش‌فرض `g1` «گروه ۱» و `g2` «گروه ۲» و قابلیت افزودن بخش‌های جدید) و `workspace_members`.
+  - افزودن ستون‌های پیام خصوصی روی `users` (`private_chat_id`، `dm_started_at`، `dm_notifications_enabled`، `dm_blocked`)، تفکیک بخش هدف روی `class_schedules` و `assignments` و ردیابی تحویل به ازای هر گیرنده در `reminder_deliveries`.
+  - انتقال ایمن داده‌های موجود (`workspace 1` متصل به گروه `-5069709564` و عضویت کاربر `640422972` به عنوان `owner`) بدون حذف رکوردهای قبلی (`processed_updates`: ۲۲ رکورد حفظ شد).
+- **موتور ویزارد مکالمه‌ای تک‌سوالی ([`src/services/wizard-engine.ts`](../src/services/wizard-engine.ts) و [`src/services/wizard-handlers.ts`](../src/services/wizard-handlers.ts)):**
+  - بازطراحی ثبت درس/برنامه (بدون فیلدهای شماره کلاس و مکان برگزاری)، ثبت تکلیف و ثبت یادآور با نمایش `مرحله X از ۵`، پیش‌پرکردن مقادیر استخراج‌شده، پشتیبانی زمان‌های انعطاف‌پذیر فارسی و انگلیسی، دکمه‌های واقعی `بازگشت` (`wiz:back:`) و `انصراف` (`wiz:cancel:`) و تاییدیه نهایی منوط به Read-back از D1.
+- **موتور یادآور تفکیک‌شده بر اساس بخش ([`src/services/reminder-engine.ts`](../src/services/reminder-engine.ts)):**
+  - حفظ زمان‌بندی ۷۲ و ۲۴ ساعته پیش از ددلاین، ارسال یادآور اختصاصی `گروه ۱` / `گروه ۲` صرفاً به `private_chat_id` کاربران مجاز همان بخش (یا گروه تلگرامی اختصاصی متصل به آن بخش) و علامت‌گذاری خودکار `dm_blocked = 1` در مواجهه با خطای `403`.
+- **شروع مستقل در پی‌وی و تریگر `گومبا` ([`src/services/study-handlers.ts`](../src/services/study-handlers.ts)، [`src/lib/sanitize.ts`](../src/lib/sanitize.ts)):**
+  - آنبوردینگ پی‌وی با سوال «شما دانشجوی کدوم گروه هستید؟» بدون پیش‌نیاز عضویت گروه، دستور `/settings` و پشتیبانی تریگر دقیق `گومبا` با نرمال‌سازی حروف فارسی/عربی و بدون بازنشانی اطلاعات یا ویزارد فعال.
+
+### ۳. فهرست فایل‌های ایجادشده و تغییریافته
+
+- **فایل‌های جدید:**
+  - `migrations/0002_ux_sections_workspaces.sql`
+  - `src/services/wizard-engine.ts`
+  - `src/services/wizard-handlers.ts`
+  - `tests/runtime/ux-sections-wizards.test.ts`
+- **فایل‌های ویرایش‌شده:**
+  - `src/db/repositories.ts`، `src/lib/sanitize.ts`، `src/nlp/persian-parser.ts`، `src/services/admin-handlers.ts`، `src/services/auth.ts`، `src/services/reminder-engine.ts`، `src/services/schedule-service.ts`، `src/services/study-handlers.ts`، `src/services/telegram-sync.ts`، `src/services/upload-callback.ts`، `src/telegram/api.ts`، `src/telegram/keyboards.ts`، `src/types.ts`، `wrangler.jsonc`، `worker-configuration.d.ts`
+  - تست‌ها: `tests/runtime/ux-sections-wizards.test.ts`، `tests/runtime/assignments-reminders.test.ts`، `tests/runtime/schedules-retrieval.test.ts`، `tests/runtime/upload-pipeline.test.ts`، `tests/runtime/webhook-auth.test.ts`، `tests/unit/crypto-sanitize.test.ts`، `tests/unit/persian-parser.test.ts`
+  - مستندات: `README.md`، `docs/ARCHITECTURE.md`، `docs/SETUP_AND_DEPLOYMENT.md`، `docs/USER_AND_ADMIN_GUIDE.md`، `docs/DEVELOPMENT_LOG.md`
+
+### ۴. نتایج واقعی تست، استقرار و راستی‌آزمایی زنده
+
+- **تست‌های خودکار محلی (`workerd` + Vitest):** پس از تغییرات نهایی `npm run types`، `npm run typecheck`، `npm test` (۹ فایل تست، ۳۶ تست پاس‌شده بدون خطا یا skip) و `npm run build:dry-run` با موفقیت کامل اجرا شدند.
+- **مهاجرت D1 زنده (`study-assistant-db` — `01cfa828-b794-41cc-a0df-58f2d4a34cc4`):**
+  - جدول `d1_migrations` دارای ۲ مهاجرت ثبت‌شده (`0001_initial_schema.sql` و `0002_ux_sections_workspaces.sql`) است.
+  - استعلام زنده پس از مهاجرت: `workspaces_cnt: 1`, `sections_cnt: 2` (`g1` و `g2`), `workspace_members_cnt: 1`, `groups_cnt: 1`, `users_cnt: 1`, `processed_updates_cnt: 22`, `conv_states_cnt: 0` (و جدول موقت `_mig_*` وجود ندارد).
+- **استقرار Cloudflare Worker (`study-assistant-bot`):**
+  - آدرس: `https://study-assistant-bot.mrmki1300.workers.dev`
+  - آخرین نسخه مستقرشده: `etag: "efb2d9b04e35c04acfe822bada17688618f7fb652906deef49eeffb6b867e8c3"`، `modifiedOn: "2026-12-23T21:59:18.259972Z"`، حجم باندل فشرده‌سازی‌شده: `259.90 KiB` (`gzip: 55.47 KiB`).
+  - بررسی سلامت و امنیت: `GET /health -> HTTP 200` (`healthy`)، `POST /telegram/webhook` بدون هدر معتبر `HTTP 401` و `POST /internal/upload-callback` بدون امضای HMAC `HTTP 401`.
+- **همگام‌سازی تلگرام و GitHub Actions (`verify-and-register.yml` Run ID `51448149855`):**
+  - وضعیت: `completed / success`.
+  - خروجی `getMe()` ربات: `id: 8905822976`, `username: "lazygoombabot"`, `can_join_groups: true`, `can_read_all_group_messages: false`.
+  - `commandsSet: true` (۱۸ دستور شامل `/settings`) و `webhookSet: true` با `pending_update_count: 0`.
+- **تله‌متری Workers Observability:** رویدادهای زنده تایید می‌کنند که Cron دقیقه‌ای `* * * * *` هر دقیقه با لاگ `Scheduled reminder sweep completed` اجرا می‌شود و درخواست‌های `/health`، `sync-telegram` و رد درخواست‌های غیرمجاز `401` بدون خطا ثبت شده‌اند.
+
+### ۵. موارد نیازمند اقدام دستی کاربر و محدودیت‌های باقی‌مانده
+
+1. **حالت حریم خصوصی برای `گومبا` در گروه (`can_read_all_group_messages: false`):** تا زمانی که در `@BotFather` گزینه **Group Privacy -> Turn off** غیرفعال نشود یا ربات Admin گروه نشود، کلمه مستقل `گومبا` بدون منشن یا ریپلای در گروه تلگرام توسط سرور تلگرام به Worker تحویل داده نمی‌شود (در چت خصوصی همین الان فعال است).
+2. **آزمایش میدانی با تعامل کاربر واقعی در گروه تلگرام:** جریان کامل در `workerd` (۳۶ تست) و سلامت/وب‌هوک/Cron در کلادفلر تایید شده‌اند؛ ارسال واقعی فایل از اپلیکیشن تلگرام توسط اعضای کلاس و ارسال کلمه `گومبا` در گروه پس از تنظیم Privacy Mode آماده آزمایش میدانی توسط مدیر است.
+3. **چرخش سکرت‌ها (Security Rotation):** با توجه به درج `TELEGRAM_BOT_TOKEN` و `GITHUB_DISPATCH_TOKEN` در متن گفتگو، حتماً پس از اطمینان از عملکرد ربات هر دو توکن را بازتولید (Rotate) کرده و در Secrets کلادفلر و مخزن `msk777980/holdbase` به‌روزرسانی کنید.

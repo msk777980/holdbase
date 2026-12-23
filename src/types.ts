@@ -66,6 +66,11 @@ export interface TelegramUpdate {
 }
 
 export type MemberRole = "admin" | "student" | "banned";
+export type WorkspaceRole = "owner" | "admin" | "student" | "banned";
+export type ActorTier = "system_admin" | "group_admin" | "student" | "private_user" | "banned";
+export type VisibilityScope = "auto" | "shared" | "section" | "personal";
+export type ReminderTargetScope = "auto" | "shared" | "section" | "personal";
+
 export type RecordType = "assignment" | "exam" | "project" | "announcement";
 export type AssignmentStatus = "active" | "completed" | "canceled" | "expired";
 export type ReminderStatus = "pending" | "processing" | "sent" | "failed" | "canceled";
@@ -79,6 +84,48 @@ export type UploadJobStatus =
   | "failed"
   | "canceled";
 
+export interface WorkspaceRecord {
+  id: number;
+  slug: string;
+  title: string;
+  timezone: string;
+  language: string;
+  default_reminder_offsets_json: string;
+  class_reminder_minutes: number;
+  section_change_locked: number;
+  allow_private_registration: number;
+  primary_telegram_chat_id: number | null;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AcademicSectionRecord {
+  id: number;
+  workspace_id: number;
+  code: string;
+  title: string;
+  sort_order: number;
+  telegram_chat_id: number | null;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceMemberRecord {
+  id: number;
+  workspace_id: number;
+  user_id: number;
+  role: WorkspaceRole;
+  section_id: number | null;
+  section_title?: string | null;
+  section_code?: string | null;
+  is_group_verified: number;
+  section_locked: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface GroupRecord {
   telegram_chat_id: number;
   title: string | null;
@@ -89,6 +136,8 @@ export interface GroupRecord {
   default_reminder_offsets_json: string;
   class_reminder_minutes: number;
   settings_json: string;
+  workspace_id: number | null;
+  section_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -100,6 +149,10 @@ export interface UserRecord {
   last_name: string | null;
   display_name: string;
   language: string;
+  private_chat_id: number | null;
+  dm_started_at: string | null;
+  dm_notifications_enabled: number;
+  dm_blocked: number;
   created_at: string;
   updated_at: string;
 }
@@ -117,7 +170,8 @@ export interface GroupMemberRecord {
 
 export interface ProfessorRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
   name: string;
   normalized_name: string;
   aliases_json: string;
@@ -128,7 +182,10 @@ export interface ProfessorRecord {
 
 export interface CourseRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
+  section_id: number | null;
+  section_title?: string | null;
   code: string | null;
   slug: string;
   title: string;
@@ -145,10 +202,14 @@ export interface CourseRecord {
 
 export interface ClassScheduleRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
   course_id: number;
   course_title?: string;
   course_slug?: string;
+  section_id: number | null;
+  section_title?: string | null;
+  section_code?: string | null;
   professor_id: number | null;
   professor_name?: string | null;
   weekday: number;
@@ -166,7 +227,11 @@ export interface ClassScheduleRecord {
 
 export interface AssignmentRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
+  section_id: number | null;
+  section_title?: string | null;
+  visibility_scope: VisibilityScope;
   course_id: number | null;
   course_title?: string | null;
   professor_id: number | null;
@@ -192,7 +257,10 @@ export interface AssignmentRecord {
 
 export interface ReminderRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
+  section_id: number | null;
+  target_scope: ReminderTargetScope;
   assignment_id: number | null;
   class_schedule_id: number | null;
   reminder_type: "assignment_offset" | "custom" | "class_advance";
@@ -215,7 +283,9 @@ export interface ReminderRecord {
 
 export interface MaterialRecord {
   id: number;
-  chat_id: number;
+  workspace_id: number;
+  chat_id: number | null;
+  section_id: number | null;
   course_id: number | null;
   course_title?: string | null;
   course_slug: string;
@@ -244,7 +314,9 @@ export interface MaterialRecord {
 export interface UploadJobRecord {
   id: string;
   idempotency_key: string;
+  workspace_id: number;
   chat_id: number;
+  section_id: number | null;
   uploader_id: number;
   uploader_name: string;
   source_message_id: number;
@@ -281,4 +353,24 @@ export interface ConversationStateRecord {
   expires_at_utc: string;
   created_at: string;
   updated_at: string;
+}
+
+export type WizardWorkflow =
+  | "onboarding"
+  | "add_course"
+  | "edit_schedule"
+  | "add_task"
+  | "edit_task"
+  | "manage_sections"
+  | "upload_file";
+
+export interface WizardSession<TData = Record<string, unknown>> {
+  token: string;
+  workflow: WizardWorkflow;
+  step: string;
+  history: string[];
+  workspaceId: number;
+  data: TData;
+  promptMessageId?: number | null;
+  startedAt: string;
 }

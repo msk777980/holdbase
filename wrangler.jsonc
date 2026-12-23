@@ -40,7 +40,8 @@
     "DEFAULT_LANGUAGE": "fa",
     "MAX_TELEGRAM_DOWNLOAD_BYTES": "20971520",
     "ENABLE_WORKERS_AI": "true",
-    "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "ADMIN_USER_IDS": ""
   },
   "secrets": {
     "required": [

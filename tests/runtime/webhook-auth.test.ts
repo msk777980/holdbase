@@ -16,7 +16,7 @@ function webhookRequest(body: unknown, secret = "test-webhook-secret"): Request 
 describe("Webhook authentication, idempotency, setup, and RBAC", () => {
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM reminders; DELETE FROM assignments; DELETE FROM materials; DELETE FROM upload_jobs; DELETE FROM class_schedules; DELETE FROM courses; DELETE FROM professors; DELETE FROM group_members; DELETE FROM groups; DELETE FROM users; DELETE FROM bot_config;",
+      "DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM reminder_deliveries; DELETE FROM reminders; DELETE FROM assignments; DELETE FROM materials; DELETE FROM upload_jobs; DELETE FROM class_schedules; DELETE FROM courses; DELETE FROM professors; DELETE FROM workspace_members; DELETE FROM academic_sections; DELETE FROM group_members; DELETE FROM groups; DELETE FROM workspaces; DELETE FROM users; DELETE FROM bot_config;",
     );
   });
 
@@ -45,6 +45,18 @@ describe("Webhook authentication, idempotency, setup, and RBAC", () => {
         return Response.json({
           ok: true,
           result: { status: "administrator", user: { id: 1001, is_bot: false, first_name: "Ali" } },
+        });
+      }
+      if (url.endsWith("/getMe")) {
+        return Response.json({
+          ok: true,
+          result: {
+            id: 9999,
+            is_bot: true,
+            first_name: "Goomba",
+            username: "lazygoombabot",
+            can_read_all_group_messages: false,
+          },
         });
       }
       if (url.endsWith("/sendMessage")) {

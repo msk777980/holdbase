@@ -1,5 +1,5 @@
 import { MATERIAL_CATEGORIES } from "../config/constants";
-import { GroupAndUserRepo, MaterialAndUploadRepo } from "../db/repositories";
+import { MaterialAndUploadRepo, WorkspaceRepo } from "../db/repositories";
 import { verifyCallbackSignature } from "../lib/crypto";
 import { formatJalaliDate } from "../lib/jalali";
 import { logger } from "../lib/logger";
@@ -54,14 +54,13 @@ export async function handleUploadCallbackRequest(request: Request, env: Env): P
     return Response.json({ ok: false, error: "Upload job not found" }, { status: 404 });
   }
 
-  // Idempotent guard: already finalized with the same terminal state
   if (job.status === "completed" || job.status === "duplicate") {
     return Response.json({ ok: true, idempotent: true, status: job.status, material_id: job.material_id });
   }
 
   const tg = new TelegramApiClient(env.TELEGRAM_BOT_TOKEN);
-  const group = await GroupAndUserRepo.getGroup(env.DB, job.chat_id);
-  const tz = group?.timezone ?? env.DEFAULT_TIMEZONE ?? "Asia/Tehran";
+  const ws = await WorkspaceRepo.getById(env.DB, job.workspace_id);
+  const tz = ws?.timezone ?? env.DEFAULT_TIMEZONE ?? "Asia/Tehran";
   const category = MATERIAL_CATEGORIES.find((c) => c.slug === job.category_slug);
   const categoryLabel = category?.labelFa ?? "عمومی";
 
@@ -71,7 +70,9 @@ export async function handleUploadCallbackRequest(request: Request, env: Env): P
     }
 
     const material = await MaterialAndUploadRepo.upsertMaterial(env.DB, {
+      workspaceId: job.workspace_id,
       chatId: job.chat_id,
+      sectionId: job.section_id,
       courseId: job.course_id,
       courseSlug: job.course_slug,
       categorySlug: job.category_slug,
@@ -123,7 +124,7 @@ export async function handleUploadCallbackRequest(request: Request, env: Env): P
 
   if (payload.status === "duplicate") {
     const existing = payload.sha256
-      ? await MaterialAndUploadRepo.findMaterialBySha256(env.DB, job.chat_id, payload.sha256)
+      ? await MaterialAndUploadRepo.findMaterialBySha256(env.DB, job.workspace_id, payload.sha256, true)
       : null;
 
     await MaterialAndUploadRepo.updateUploadJob(env.DB, job.id, {
@@ -151,7 +152,6 @@ export async function handleUploadCallbackRequest(request: Request, env: Env): P
     return Response.json({ ok: true, status: "duplicate", material_id: existing?.id ?? null });
   }
 
-  // Failed
   await MaterialAndUploadRepo.updateUploadJob(env.DB, job.id, {
     status: "failed",
     errorMessage: payload.error_message ?? "Unknown upload failure",

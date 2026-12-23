@@ -1,6 +1,7 @@
 import { CONVERSATION_STATE_TTL_MS, DEFAULT_REMINDER_OFFSETS_MINUTES } from "../config/constants";
 import { normalizeLookupKey, normalizePersianText, toSafeSlug } from "../lib/sanitize";
 import type {
+  AcademicSectionRecord,
   AssignmentRecord,
   AssignmentStatus,
   ClassScheduleRecord,
@@ -13,11 +14,16 @@ import type {
   ProfessorRecord,
   RecordType,
   ReminderRecord,
+  ReminderTargetScope,
   TelegramChat,
   TelegramUser,
   UploadJobRecord,
   UploadJobStatus,
   UserRecord,
+  VisibilityScope,
+  WorkspaceMemberRecord,
+  WorkspaceRecord,
+  WorkspaceRole,
 } from "../types";
 
 export function nowIso(): string {
@@ -117,19 +123,289 @@ export const RateLimitRepo = {
   },
 };
 
-export const GroupAndUserRepo = {
-  async upsertUser(db: D1Database, user: TelegramUser): Promise<UserRecord> {
+export const WorkspaceRepo = {
+  async getById(db: D1Database, workspaceId: number): Promise<WorkspaceRecord | null> {
+    return db.prepare(`SELECT * FROM workspaces WHERE id = ?`).bind(workspaceId).first<WorkspaceRecord>();
+  },
+
+  async getDefault(db: D1Database): Promise<WorkspaceRecord | null> {
+    const defaultIdRaw = await BotConfigRepo.get(db, "default_workspace_id");
+    if (defaultIdRaw) {
+      const id = Number.parseInt(defaultIdRaw, 10);
+      if (Number.isFinite(id)) {
+        const ws = await this.getById(db, id);
+        if (ws) return ws;
+      }
+    }
+    return db
+      .prepare(`SELECT * FROM workspaces ORDER BY CASE WHEN primary_telegram_chat_id IS NOT NULL THEN 0 ELSE 1 END, id ASC LIMIT 1`)
+      .first<WorkspaceRecord>();
+  },
+
+  async ensureDefault(
+    db: D1Database,
+    options?: {
+      title?: string;
+      timezone?: string;
+      createdBy?: number | null;
+      primaryTelegramChatId?: number | null;
+      classReminderMinutes?: number;
+      defaultReminderOffsets?: number[];
+      slug?: string;
+    },
+  ): Promise<WorkspaceRecord> {
+    const existing = await this.getDefault(db);
+    if (existing) {
+      await this.ensureDefaultSections(db, existing.id);
+      return existing;
+    }
+
     const now = nowIso();
-    const displayName = buildDisplayName(user);
+    const slug = options?.slug ?? "default-study";
+    const tz = options?.timezone ?? "Asia/Tehran";
+    const offsets = options?.defaultReminderOffsets ?? [...DEFAULT_REMINDER_OFFSETS_MINUTES];
     await db
       .prepare(
-        `INSERT INTO users (telegram_user_id, username, first_name, last_name, display_name, language, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'fa', ?, ?)
+        `INSERT OR IGNORE INTO workspaces (
+           slug, title, timezone, language, default_reminder_offsets_json,
+           class_reminder_minutes, section_change_locked, allow_private_registration,
+           primary_telegram_chat_id, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, 'fa', ?, ?, 0, 0, ?, ?, ?, ?)`,
+      )
+      .bind(
+        slug,
+        options?.title ?? "دستیار درسی کلاس",
+        tz,
+        JSON.stringify(offsets),
+        options?.classReminderMinutes ?? 0,
+        options?.primaryTelegramChatId ?? null,
+        options?.createdBy ?? null,
+        now,
+        now,
+      )
+      .run();
+
+    const ws = await db.prepare(`SELECT * FROM workspaces WHERE slug = ?`).bind(slug).first<WorkspaceRecord>();
+    const resolved = ws ?? (await this.getDefault(db));
+    if (!resolved) throw new Error("Failed to ensure default workspace");
+
+    await BotConfigRepo.setIfAbsent(db, "default_workspace_id", String(resolved.id));
+    await this.ensureDefaultSections(db, resolved.id);
+    return resolved;
+  },
+
+  async ensureDefaultSections(db: D1Database, workspaceId: number): Promise<AcademicSectionRecord[]> {
+    const existing = await this.listSections(db, workspaceId, false);
+    if (existing.length === 0) {
+      const now = nowIso();
+      await db.batch([
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO academic_sections (workspace_id, code, title, sort_order, telegram_chat_id, is_active, created_at, updated_at)
+             VALUES (?, 'g1', 'گروه ۱', 1, NULL, 1, ?, ?)`,
+          )
+          .bind(workspaceId, now, now),
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO academic_sections (workspace_id, code, title, sort_order, telegram_chat_id, is_active, created_at, updated_at)
+             VALUES (?, 'g2', 'گروه ۲', 2, NULL, 1, ?, ?)`,
+          )
+          .bind(workspaceId, now, now),
+      ]);
+    }
+    return this.listSections(db, workspaceId, true);
+  },
+
+  async listSections(db: D1Database, workspaceId: number, activeOnly = true): Promise<AcademicSectionRecord[]> {
+    const sql = activeOnly
+      ? `SELECT * FROM academic_sections WHERE workspace_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC`
+      : `SELECT * FROM academic_sections WHERE workspace_id = ? ORDER BY sort_order ASC, id ASC`;
+    const res = await db.prepare(sql).bind(workspaceId).all<AcademicSectionRecord>();
+    return res.results;
+  },
+
+  async getSectionById(db: D1Database, workspaceId: number, sectionId: number): Promise<AcademicSectionRecord | null> {
+    return db
+      .prepare(`SELECT * FROM academic_sections WHERE workspace_id = ? AND id = ?`)
+      .bind(workspaceId, sectionId)
+      .first<AcademicSectionRecord>();
+  },
+
+  async getSectionByTelegramChatId(db: D1Database, telegramChatId: number): Promise<AcademicSectionRecord | null> {
+    return db
+      .prepare(`SELECT * FROM academic_sections WHERE telegram_chat_id = ? AND is_active = 1 LIMIT 1`)
+      .bind(telegramChatId)
+      .first<AcademicSectionRecord>();
+  },
+
+  async createSection(db: D1Database, workspaceId: number, title: string, customCode?: string): Promise<AcademicSectionRecord> {
+    const cleanTitle = normalizePersianText(title);
+    const existing = await this.listSections(db, workspaceId, false);
+    const nextOrder = existing.reduce((max, s) => Math.max(max, s.sort_order), 0) + 1;
+    const baseCode = customCode ? toSafeSlug(customCode, `g${nextOrder}`) : `g${nextOrder}`;
+    let code = baseCode;
+    let suffix = 2;
+    while (existing.some((s) => s.code === code && normalizeLookupKey(s.title) !== normalizeLookupKey(cleanTitle))) {
+      code = `${baseCode}-${suffix++}`;
+    }
+
+    const now = nowIso();
+    await db
+      .prepare(
+        `INSERT INTO academic_sections (workspace_id, code, title, sort_order, telegram_chat_id, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, NULL, 1, ?, ?)
+         ON CONFLICT(workspace_id, title) DO UPDATE SET
+           is_active = 1,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(workspaceId, code, cleanTitle, nextOrder, now, now)
+      .run();
+
+    const row = await db
+      .prepare(`SELECT * FROM academic_sections WHERE workspace_id = ? AND title = ?`)
+      .bind(workspaceId, cleanTitle)
+      .first<AcademicSectionRecord>();
+    if (!row) throw new Error("Failed to verify created academic section");
+    return row;
+  },
+
+  async updateSectionGroupLink(
+    db: D1Database,
+    workspaceId: number,
+    sectionId: number,
+    telegramChatId: number | null,
+  ): Promise<AcademicSectionRecord | null> {
+    const now = nowIso();
+    if (telegramChatId !== null) {
+      await db
+        .prepare(`UPDATE academic_sections SET telegram_chat_id = NULL, updated_at = ? WHERE workspace_id = ? AND telegram_chat_id = ?`)
+        .bind(now, workspaceId, telegramChatId)
+        .run();
+    }
+    await db
+      .prepare(`UPDATE academic_sections SET telegram_chat_id = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`)
+      .bind(telegramChatId, now, workspaceId, sectionId)
+      .run();
+    return this.getSectionById(db, workspaceId, sectionId);
+  },
+
+  async updateSettings(
+    db: D1Database,
+    workspaceId: number,
+    patch: {
+      title?: string;
+      timezone?: string;
+      defaultReminderOffsets?: number[];
+      classReminderMinutes?: number;
+      sectionChangeLocked?: boolean;
+      allowPrivateRegistration?: boolean;
+      primaryTelegramChatId?: number | null;
+    },
+  ): Promise<WorkspaceRecord> {
+    const sets: string[] = ["updated_at = ?"];
+    const args: unknown[] = [nowIso()];
+    if (patch.title !== undefined) {
+      sets.push("title = ?");
+      args.push(patch.title);
+    }
+    if (patch.timezone !== undefined) {
+      sets.push("timezone = ?");
+      args.push(patch.timezone);
+    }
+    if (patch.defaultReminderOffsets !== undefined) {
+      sets.push("default_reminder_offsets_json = ?");
+      args.push(JSON.stringify(patch.defaultReminderOffsets));
+    }
+    if (patch.classReminderMinutes !== undefined) {
+      sets.push("class_reminder_minutes = ?");
+      args.push(patch.classReminderMinutes);
+    }
+    if (patch.sectionChangeLocked !== undefined) {
+      sets.push("section_change_locked = ?");
+      args.push(patch.sectionChangeLocked ? 1 : 0);
+    }
+    if (patch.allowPrivateRegistration !== undefined) {
+      sets.push("allow_private_registration = ?");
+      args.push(patch.allowPrivateRegistration ? 1 : 0);
+    }
+    if (patch.primaryTelegramChatId !== undefined) {
+      sets.push("primary_telegram_chat_id = ?");
+      args.push(patch.primaryTelegramChatId);
+    }
+    args.push(workspaceId);
+    await db.prepare(`UPDATE workspaces SET ${sets.join(", ")} WHERE id = ?`).bind(...args).run();
+
+    const updated = await this.getById(db, workspaceId);
+    if (!updated) throw new Error("Failed to read back updated workspace");
+    return updated;
+  },
+
+  async resolveForChat(db: D1Database, chatId?: number | null, explicitWorkspaceId?: number | null): Promise<WorkspaceRecord> {
+    if (explicitWorkspaceId) {
+      const ws = await this.getById(db, explicitWorkspaceId);
+      if (ws) {
+        await this.ensureDefaultSections(db, ws.id);
+        return ws;
+      }
+    }
+    if (chatId) {
+      const grp = await db.prepare(`SELECT * FROM groups WHERE telegram_chat_id = ?`).bind(chatId).first<GroupRecord>();
+      if (grp?.workspace_id) {
+        const ws = await this.getById(db, grp.workspace_id);
+        if (ws) {
+          await this.ensureDefaultSections(db, ws.id);
+          return ws;
+        }
+      }
+      if (grp && grp.chat_type !== "private") {
+        let offsets: number[] = [...DEFAULT_REMINDER_OFFSETS_MINUTES];
+        try {
+          const parsed = JSON.parse(grp.default_reminder_offsets_json) as number[];
+          if (Array.isArray(parsed) && parsed.length > 0) offsets = parsed;
+        } catch {
+          // keep default
+        }
+        const ws = await this.ensureDefault(db, {
+          slug: `tg-${Math.abs(grp.telegram_chat_id)}`,
+          title: grp.title || "کلاس دانشگاه",
+          timezone: grp.timezone || "Asia/Tehran",
+          primaryTelegramChatId: grp.is_authorized === 1 ? grp.telegram_chat_id : null,
+          classReminderMinutes: grp.class_reminder_minutes ?? 30,
+          defaultReminderOffsets: offsets,
+        });
+        await db
+          .prepare(`UPDATE groups SET workspace_id = ?, updated_at = ? WHERE telegram_chat_id = ?`)
+          .bind(ws.id, nowIso(), grp.telegram_chat_id)
+          .run();
+        return ws;
+      }
+    }
+    return this.ensureDefault(db);
+  },
+};
+
+export const GroupAndUserRepo = {
+  async upsertUser(db: D1Database, user: TelegramUser, options?: { isPrivateChat?: boolean }): Promise<UserRecord> {
+    const now = nowIso();
+    const displayName = buildDisplayName(user);
+    const privateChatId = options?.isPrivateChat ? user.id : null;
+    const dmStartedAt = options?.isPrivateChat ? now : null;
+    const resetBlocked = options?.isPrivateChat ? 0 : null;
+
+    await db
+      .prepare(
+        `INSERT INTO users (
+           telegram_user_id, username, first_name, last_name, display_name, language,
+           private_chat_id, dm_started_at, dm_notifications_enabled, dm_blocked, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'fa', ?, ?, 1, 0, ?, ?)
          ON CONFLICT(telegram_user_id) DO UPDATE SET
            username = excluded.username,
            first_name = excluded.first_name,
            last_name = excluded.last_name,
            display_name = excluded.display_name,
+           private_chat_id = COALESCE(excluded.private_chat_id, users.private_chat_id),
+           dm_started_at = COALESCE(users.dm_started_at, excluded.dm_started_at),
+           dm_blocked = CASE WHEN ? IS NOT NULL THEN ? ELSE users.dm_blocked END,
            updated_at = excluded.updated_at`,
       )
       .bind(
@@ -138,24 +414,152 @@ export const GroupAndUserRepo = {
         user.first_name ?? null,
         user.last_name ?? null,
         displayName,
+        privateChatId,
+        dmStartedAt,
         now,
         now,
+        resetBlocked,
+        resetBlocked,
       )
       .run();
 
-    const record = await db
-      .prepare(`SELECT * FROM users WHERE telegram_user_id = ?`)
-      .bind(user.id)
-      .first<UserRecord>();
+    const record = await this.getUser(db, user.id);
     if (!record) throw new Error("Failed to upsert user");
     return record;
   },
 
-  async getGroup(db: D1Database, chatId: number): Promise<GroupRecord | null> {
+  async getUser(db: D1Database, userId: number): Promise<UserRecord | null> {
+    return db.prepare(`SELECT * FROM users WHERE telegram_user_id = ?`).bind(userId).first<UserRecord>();
+  },
+
+  async updateUserDmSettings(
+    db: D1Database,
+    userId: number,
+    patch: { dmNotificationsEnabled?: boolean; dmBlocked?: boolean; privateChatId?: number | null },
+  ): Promise<UserRecord> {
+    const sets: string[] = ["updated_at = ?"];
+    const args: unknown[] = [nowIso()];
+    if (patch.dmNotificationsEnabled !== undefined) {
+      sets.push("dm_notifications_enabled = ?");
+      args.push(patch.dmNotificationsEnabled ? 1 : 0);
+    }
+    if (patch.dmBlocked !== undefined) {
+      sets.push("dm_blocked = ?");
+      args.push(patch.dmBlocked ? 1 : 0);
+    }
+    if (patch.privateChatId !== undefined) {
+      sets.push("private_chat_id = ?");
+      args.push(patch.privateChatId);
+    }
+    args.push(userId);
+    await db.prepare(`UPDATE users SET ${sets.join(", ")} WHERE telegram_user_id = ?`).bind(...args).run();
+    const row = await this.getUser(db, userId);
+    if (!row) throw new Error("Failed to read back user DM settings");
+    return row;
+  },
+
+  async getWorkspaceMember(db: D1Database, workspaceId: number, userId: number): Promise<WorkspaceMemberRecord | null> {
     return db
-      .prepare(`SELECT * FROM groups WHERE telegram_chat_id = ?`)
-      .bind(chatId)
-      .first<GroupRecord>();
+      .prepare(
+        `SELECT wm.*, s.title AS section_title, s.code AS section_code
+         FROM workspace_members wm
+         LEFT JOIN academic_sections s ON s.id = wm.section_id
+         WHERE wm.workspace_id = ? AND wm.user_id = ?`,
+      )
+      .bind(workspaceId, userId)
+      .first<WorkspaceMemberRecord>();
+  },
+
+  async upsertWorkspaceMember(
+    db: D1Database,
+    workspaceId: number,
+    userId: number,
+    patch: {
+      role?: WorkspaceRole;
+      sectionId?: number | null;
+      isGroupVerified?: boolean;
+      sectionLocked?: boolean;
+    },
+  ): Promise<WorkspaceMemberRecord> {
+    const existing = await this.getWorkspaceMember(db, workspaceId, userId);
+    const now = nowIso();
+    const role = patch.role ?? existing?.role ?? "student";
+    const sectionId = patch.sectionId !== undefined ? patch.sectionId : (existing?.section_id ?? null);
+    const isGroupVerified =
+      patch.isGroupVerified !== undefined
+        ? patch.isGroupVerified
+          ? 1
+          : 0
+        : (existing?.is_group_verified ?? 0);
+    const sectionLocked =
+      patch.sectionLocked !== undefined
+        ? patch.sectionLocked
+          ? 1
+          : 0
+        : (existing?.section_locked ?? 0);
+
+    await db
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, section_id, is_group_verified, section_locked, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+           role = excluded.role,
+           section_id = excluded.section_id,
+           is_group_verified = excluded.is_group_verified,
+           section_locked = excluded.section_locked,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(workspaceId, userId, role, sectionId, isGroupVerified, sectionLocked, now, now)
+      .run();
+
+    const verified = await this.getWorkspaceMember(db, workspaceId, userId);
+    if (!verified) throw new Error("Failed to read back workspace member");
+    return verified;
+  },
+
+  async listWorkspaceMembers(
+    db: D1Database,
+    workspaceId: number,
+  ): Promise<Array<WorkspaceMemberRecord & { display_name: string; username: string | null; private_chat_id: number | null; dm_notifications_enabled: number; dm_blocked: number }>> {
+    const res = await db
+      .prepare(
+        `SELECT wm.*, s.title AS section_title, s.code AS section_code,
+                u.display_name, u.username, u.private_chat_id, u.dm_notifications_enabled, u.dm_blocked
+         FROM workspace_members wm
+         JOIN users u ON u.telegram_user_id = wm.user_id
+         LEFT JOIN academic_sections s ON s.id = wm.section_id
+         WHERE wm.workspace_id = ?
+         ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'student' THEN 2 ELSE 3 END, wm.updated_at DESC`,
+      )
+      .bind(workspaceId)
+      .all<WorkspaceMemberRecord & { display_name: string; username: string | null; private_chat_id: number | null; dm_notifications_enabled: number; dm_blocked: number }>();
+    return res.results;
+  },
+
+  async listSectionDmRecipients(
+    db: D1Database,
+    workspaceId: number,
+    sectionId: number | null,
+  ): Promise<Array<{ user_id: number; private_chat_id: number; display_name: string }>> {
+    const sectionFilter = sectionId !== null ? `AND wm.section_id = ?` : "";
+    const stmt = db.prepare(
+      `SELECT wm.user_id, u.private_chat_id, u.display_name
+       FROM workspace_members wm
+       JOIN users u ON u.telegram_user_id = wm.user_id
+       WHERE wm.workspace_id = ?
+         AND wm.role != 'banned'
+         ${sectionFilter}
+         AND u.private_chat_id IS NOT NULL
+         AND u.dm_notifications_enabled = 1
+         AND u.dm_blocked = 0`,
+    );
+    const bound = sectionId !== null ? stmt.bind(workspaceId, sectionId) : stmt.bind(workspaceId);
+    const res = await bound.all<{ user_id: number; private_chat_id: number; display_name: string }>();
+    return res.results;
+  },
+
+  async getGroup(db: D1Database, chatId: number): Promise<GroupRecord | null> {
+    return db.prepare(`SELECT * FROM groups WHERE telegram_chat_id = ?`).bind(chatId).first<GroupRecord>();
   },
 
   async listAuthorizedGroups(db: D1Database): Promise<GroupRecord[]> {
@@ -175,7 +579,7 @@ export const GroupAndUserRepo = {
   async upsertGroup(
     db: D1Database,
     chat: Pick<TelegramChat, "id" | "title" | "type">,
-    options?: { timezone?: string; isAuthorized?: boolean },
+    options?: { timezone?: string; isAuthorized?: boolean; workspaceId?: number | null; sectionId?: number | null },
   ): Promise<GroupRecord> {
     const now = nowIso();
     const chatType = chat.type === "channel" ? "supergroup" : chat.type;
@@ -183,12 +587,17 @@ export const GroupAndUserRepo = {
     const tz = options?.timezone ?? "Asia/Tehran";
     await db
       .prepare(
-        `INSERT INTO groups (telegram_chat_id, title, chat_type, timezone, language, is_authorized, default_reminder_offsets_json, class_reminder_minutes, settings_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'fa', ?, ?, 30, '{}', ?, ?)
+        `INSERT INTO groups (
+           telegram_chat_id, title, chat_type, timezone, language, is_authorized,
+           default_reminder_offsets_json, class_reminder_minutes, settings_json,
+           workspace_id, section_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'fa', ?, ?, 30, '{}', ?, ?, ?, ?)
          ON CONFLICT(telegram_chat_id) DO UPDATE SET
            title = COALESCE(excluded.title, groups.title),
            chat_type = excluded.chat_type,
            is_authorized = CASE WHEN excluded.is_authorized = 1 THEN 1 ELSE groups.is_authorized END,
+           workspace_id = COALESCE(excluded.workspace_id, groups.workspace_id),
+           section_id = CASE WHEN ? THEN excluded.section_id ELSE groups.section_id END,
            updated_at = excluded.updated_at`,
       )
       .bind(
@@ -198,8 +607,11 @@ export const GroupAndUserRepo = {
         tz,
         isAuth,
         JSON.stringify([...DEFAULT_REMINDER_OFFSETS_MINUTES]),
+        options?.workspaceId ?? null,
+        options?.sectionId ?? null,
         now,
         now,
+        options?.sectionId !== undefined ? 1 : 0,
       )
       .run();
 
@@ -216,6 +628,8 @@ export const GroupAndUserRepo = {
       defaultReminderOffsets?: number[];
       classReminderMinutes?: number;
       isAuthorized?: boolean;
+      workspaceId?: number | null;
+      sectionId?: number | null;
     },
   ): Promise<void> {
     const sets: string[] = ["updated_at = ?"];
@@ -236,11 +650,25 @@ export const GroupAndUserRepo = {
       sets.push("is_authorized = ?");
       args.push(patch.isAuthorized ? 1 : 0);
     }
+    if (patch.workspaceId !== undefined) {
+      sets.push("workspace_id = ?");
+      args.push(patch.workspaceId);
+    }
+    if (patch.sectionId !== undefined) {
+      sets.push("section_id = ?");
+      args.push(patch.sectionId);
+    }
     args.push(chatId);
-    await db
-      .prepare(`UPDATE groups SET ${sets.join(", ")} WHERE telegram_chat_id = ?`)
-      .bind(...args)
-      .run();
+    await db.prepare(`UPDATE groups SET ${sets.join(", ")} WHERE telegram_chat_id = ?`).bind(...args).run();
+
+    const grp = await this.getGroup(db, chatId);
+    if (grp?.workspace_id) {
+      await WorkspaceRepo.updateSettings(db, grp.workspace_id, {
+        timezone: patch.timezone,
+        defaultReminderOffsets: patch.defaultReminderOffsets,
+        classReminderMinutes: patch.classReminderMinutes,
+      });
+    }
   },
 
   async getMember(db: D1Database, chatId: number, userId: number): Promise<GroupMemberRecord | null> {
@@ -276,7 +704,10 @@ export const GroupAndUserRepo = {
     return member;
   },
 
-  async listMembers(db: D1Database, chatId: number): Promise<Array<GroupMemberRecord & { display_name: string; username: string | null }>> {
+  async listMembers(
+    db: D1Database,
+    chatId: number,
+  ): Promise<Array<GroupMemberRecord & { display_name: string; username: string | null }>> {
     const res = await db
       .prepare(
         `SELECT gm.*, u.display_name, u.username
@@ -311,47 +742,59 @@ export const GroupAndUserRepo = {
 export const CourseAndProfessorRepo = {
   async upsertProfessor(
     db: D1Database,
-    chatId: number,
+    scopeIdOrWorkspaceId: number,
     name: string,
     aliases: string[] = [],
     contactInfo?: string | null,
+    isWorkspaceId = false,
   ): Promise<ProfessorRecord> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const now = nowIso();
     const cleanName = normalizePersianText(name);
     const norm = normalizeLookupKey(cleanName) || cleanName.toLowerCase();
     await db
       .prepare(
-        `INSERT INTO professors (chat_id, name, normalized_name, aliases_json, contact_info, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(chat_id, normalized_name) DO UPDATE SET
+        `INSERT INTO professors (workspace_id, chat_id, name, normalized_name, aliases_json, contact_info, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, normalized_name) DO UPDATE SET
            name = excluded.name,
            aliases_json = CASE WHEN excluded.aliases_json != '[]' THEN excluded.aliases_json ELSE professors.aliases_json END,
            contact_info = COALESCE(excluded.contact_info, professors.contact_info),
            updated_at = excluded.updated_at`,
       )
-      .bind(chatId, cleanName, norm, JSON.stringify(aliases), contactInfo ?? null, now, now)
+      .bind(ws.id, isWorkspaceId ? ws.primary_telegram_chat_id : scopeIdOrWorkspaceId, cleanName, norm, JSON.stringify(aliases), contactInfo ?? null, now, now)
       .run();
 
     const row = await db
-      .prepare(`SELECT * FROM professors WHERE chat_id = ? AND normalized_name = ?`)
-      .bind(chatId, norm)
+      .prepare(`SELECT * FROM professors WHERE workspace_id = ? AND normalized_name = ?`)
+      .bind(ws.id, norm)
       .first<ProfessorRecord>();
-    if (!row) throw new Error("Failed to upsert professor");
+    if (!row) throw new Error("Failed to read back saved professor");
     return row;
   },
 
-  async listProfessors(db: D1Database, chatId: number): Promise<ProfessorRecord[]> {
+  async listProfessors(db: D1Database, scopeIdOrWorkspaceId: number, isWorkspaceId = false): Promise<ProfessorRecord[]> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const res = await db
-      .prepare(`SELECT * FROM professors WHERE chat_id = ? ORDER BY name ASC`)
-      .bind(chatId)
+      .prepare(`SELECT * FROM professors WHERE workspace_id = ? ORDER BY name ASC`)
+      .bind(ws.id)
       .all<ProfessorRecord>();
     return res.results;
   },
 
-  async findProfessorByQuery(db: D1Database, chatId: number, query: string): Promise<ProfessorRecord | null> {
+  async findProfessorByQuery(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    query: string,
+    isWorkspaceId = false,
+  ): Promise<ProfessorRecord | null> {
     const normQ = normalizeLookupKey(query);
     if (!normQ) return null;
-    const professors = await this.listProfessors(db, chatId);
+    const professors = await this.listProfessors(db, scopeIdOrWorkspaceId, isWorkspaceId);
     for (const prof of professors) {
       if (prof.normalized_name === normQ) return prof;
     }
@@ -372,7 +815,9 @@ export const CourseAndProfessorRepo = {
   async createOrUpdateCourse(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
+      sectionId?: number | null;
       title: string;
       slug?: string;
       code?: string | null;
@@ -382,23 +827,71 @@ export const CourseAndProfessorRepo = {
       createdBy?: number | null;
     },
   ): Promise<CourseRecord> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     const cleanTitle = normalizePersianText(params.title);
     const normTitle = normalizeLookupKey(cleanTitle) || cleanTitle.toLowerCase();
-    const slug = toSafeSlug(params.slug || cleanTitle, "course");
-    await db
+
+    const existing = await db
+      .prepare(`SELECT * FROM courses WHERE workspace_id = ? AND normalized_title = ?`)
+      .bind(ws.id, normTitle)
+      .first<CourseRecord>();
+
+    if (existing) {
+      // If a course previously belonged to one section and is now registered for another section (or all sections),
+      // keep it shared (section_id = NULL) while its schedules stay isolated per section.
+      let nextSectionId = existing.section_id;
+      if (params.sectionId === null) {
+        nextSectionId = null;
+      } else if (params.sectionId !== undefined && existing.section_id !== null && existing.section_id !== params.sectionId) {
+        nextSectionId = null;
+      }
+
+      await db
+        .prepare(
+          `UPDATE courses
+           SET code = COALESCE(?, code),
+               professor_id = COALESCE(?, professor_id),
+               notes = COALESCE(?, notes),
+               section_id = ?,
+               is_active = 1,
+               updated_at = ?
+           WHERE id = ? AND workspace_id = ?`,
+        )
+        .bind(params.code ?? null, params.professorId ?? null, params.notes ?? null, nextSectionId, now, existing.id, ws.id)
+        .run();
+
+      const updated = await this.getCourseById(db, ws.id, existing.id, true);
+      if (!updated || updated.is_active !== 1 || updated.normalized_title !== normTitle) {
+        throw new Error("Failed to verify updated course persistence");
+      }
+      return updated;
+    }
+
+    // Generate collision-safe slug inside workspace
+    const baseSlug = toSafeSlug(params.slug || cleanTitle, "course");
+    let slug = baseSlug;
+    let suffix = 2;
+    while (true) {
+      const conflict = await db
+        .prepare(`SELECT id FROM courses WHERE workspace_id = ? AND slug = ?`)
+        .bind(ws.id, slug)
+        .first<{ id: number }>();
+      if (!conflict) break;
+      slug = `${baseSlug.slice(0, 42)}-${suffix++}`;
+    }
+
+    const res = await db
       .prepare(
-        `INSERT INTO courses (chat_id, code, slug, title, normalized_title, aliases_json, professor_id, notes, is_active, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-         ON CONFLICT(chat_id, normalized_title) DO UPDATE SET
-           code = COALESCE(excluded.code, courses.code),
-           professor_id = COALESCE(excluded.professor_id, courses.professor_id),
-           notes = COALESCE(excluded.notes, courses.notes),
-           is_active = 1,
-           updated_at = excluded.updated_at`,
+        `INSERT INTO courses (
+           workspace_id, chat_id, section_id, code, slug, title, normalized_title,
+           aliases_json, professor_id, notes, is_active, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
+        params.sectionId ?? null,
         params.code ?? null,
         slug,
         cleanTitle,
@@ -412,55 +905,76 @@ export const CourseAndProfessorRepo = {
       )
       .run();
 
-    const row = await db
-      .prepare(
-        `SELECT c.*, p.name AS professor_name
-         FROM courses c
-         LEFT JOIN professors p ON p.id = c.professor_id
-         WHERE c.chat_id = ? AND c.normalized_title = ?`,
-      )
-      .bind(params.chatId, normTitle)
-      .first<CourseRecord>();
-    if (!row) throw new Error("Failed to save course");
+    const row = await this.getCourseById(db, ws.id, res.meta.last_row_id, true);
+    if (!row || row.normalized_title !== normTitle || row.workspace_id !== ws.id) {
+      throw new Error("Failed to verify newly inserted course persistence");
+    }
     return row;
   },
 
-  async listCourses(db: D1Database, chatId: number, activeOnly = true): Promise<CourseRecord[]> {
-    const sql = activeOnly
-      ? `SELECT c.*, p.name AS professor_name FROM courses c LEFT JOIN professors p ON p.id = c.professor_id WHERE c.chat_id = ? AND c.is_active = 1 ORDER BY c.title ASC`
-      : `SELECT c.*, p.name AS professor_name FROM courses c LEFT JOIN professors p ON p.id = c.professor_id WHERE c.chat_id = ? ORDER BY c.title ASC`;
-    const res = await db.prepare(sql).bind(chatId).all<CourseRecord>();
+  async listCourses(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    options?: boolean | { activeOnly?: boolean; sectionId?: number | null; isWorkspaceId?: boolean },
+  ): Promise<CourseRecord[]> {
+    const opts = typeof options === "boolean" ? { activeOnly: options } : (options ?? {});
+    const activeOnly = opts.activeOnly ?? true;
+    const ws = opts.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
+
+    const conds: string[] = ["c.workspace_id = ?"];
+    const args: unknown[] = [ws.id];
+    if (activeOnly) conds.push("c.is_active = 1");
+    if (opts.sectionId !== undefined && opts.sectionId !== null) {
+      conds.push("(c.section_id IS NULL OR c.section_id = ?)");
+      args.push(opts.sectionId);
+    }
+
+    const res = await db
+      .prepare(
+        `SELECT c.*, p.name AS professor_name, s.title AS section_title
+         FROM courses c
+         LEFT JOIN professors p ON p.id = c.professor_id
+         LEFT JOIN academic_sections s ON s.id = c.section_id
+         WHERE ${conds.join(" AND ")}
+         ORDER BY c.title ASC`,
+      )
+      .bind(...args)
+      .all<CourseRecord>();
     return res.results;
   },
 
-  async getCourseById(db: D1Database, chatId: number, courseId: number): Promise<CourseRecord | null> {
+  async getCourseById(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    courseId: number,
+    isWorkspaceId = false,
+  ): Promise<CourseRecord | null> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     return db
       .prepare(
-        `SELECT c.*, p.name AS professor_name
+        `SELECT c.*, p.name AS professor_name, s.title AS section_title
          FROM courses c
          LEFT JOIN professors p ON p.id = c.professor_id
-         WHERE c.chat_id = ? AND c.id = ?`,
+         LEFT JOIN academic_sections s ON s.id = c.section_id
+         WHERE c.workspace_id = ? AND c.id = ?`,
       )
-      .bind(chatId, courseId)
+      .bind(ws.id, courseId)
       .first<CourseRecord>();
   },
 
-  async getCourseBySlug(db: D1Database, chatId: number, slug: string): Promise<CourseRecord | null> {
-    return db
-      .prepare(
-        `SELECT c.*, p.name AS professor_name
-         FROM courses c
-         LEFT JOIN professors p ON p.id = c.professor_id
-         WHERE c.chat_id = ? AND c.slug = ?`,
-      )
-      .bind(chatId, slug)
-      .first<CourseRecord>();
-  },
-
-  async findCourseByQuery(db: D1Database, chatId: number, query: string): Promise<CourseRecord | null> {
+  async findCourseByQuery(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    query: string,
+    isWorkspaceId = false,
+  ): Promise<CourseRecord | null> {
     const normQ = normalizeLookupKey(query);
     if (!normQ) return null;
-    const courses = await this.listCourses(db, chatId, true);
+    const courses = await this.listCourses(db, scopeIdOrWorkspaceId, { activeOnly: true, isWorkspaceId });
     for (const c of courses) {
       if (c.normalized_title === normQ || c.slug === toSafeSlug(query, "")) return c;
     }
@@ -468,10 +982,12 @@ export const CourseAndProfessorRepo = {
       if (c.normalized_title.includes(normQ) || normQ.includes(c.normalized_title)) return c;
       try {
         const aliases = JSON.parse(c.aliases_json) as string[];
-        if (aliases.some((a) => {
-          const na = normalizeLookupKey(a);
-          return na && (na === normQ || normQ.includes(na) || na.includes(normQ));
-        })) {
+        if (
+          aliases.some((a) => {
+            const na = normalizeLookupKey(a);
+            return na && (na === normQ || normQ.includes(na) || na.includes(normQ));
+          })
+        ) {
           return c;
         }
       } catch {
@@ -481,10 +997,18 @@ export const CourseAndProfessorRepo = {
     return null;
   },
 
-  async deleteCourse(db: D1Database, chatId: number, courseId: number): Promise<boolean> {
+  async deleteCourse(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    courseId: number,
+    isWorkspaceId = false,
+  ): Promise<boolean> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const res = await db
-      .prepare(`UPDATE courses SET is_active = 0, updated_at = ? WHERE chat_id = ? AND id = ?`)
-      .bind(nowIso(), chatId, courseId)
+      .prepare(`UPDATE courses SET is_active = 0, updated_at = ? WHERE workspace_id = ? AND id = ?`)
+      .bind(nowIso(), ws.id, courseId)
       .run();
     return (res.meta.changes ?? 0) === 1;
   },
@@ -494,8 +1018,10 @@ export const ScheduleRepo = {
   async create(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
       courseId: number;
+      sectionId?: number | null;
       professorId?: number | null;
       weekday: number;
       startTime: string;
@@ -507,15 +1033,21 @@ export const ScheduleRepo = {
       createdBy?: number | null;
     },
   ): Promise<ClassScheduleRecord> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     const res = await db
       .prepare(
-        `INSERT INTO class_schedules (chat_id, course_id, professor_id, weekday, start_time, end_time, location, notes, timezone, recurrence, is_active, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        `INSERT INTO class_schedules (
+           workspace_id, chat_id, course_id, section_id, professor_id, weekday,
+           start_time, end_time, location, notes, timezone, recurrence, is_active,
+           created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
         params.courseId,
+        params.sectionId ?? null,
         params.professorId ?? null,
         params.weekday,
         params.startTime,
@@ -529,72 +1061,145 @@ export const ScheduleRepo = {
         now,
       )
       .run();
+
     const id = res.meta.last_row_id;
-    const row = await this.getById(db, params.chatId, id);
-    if (!row) throw new Error("Failed to create schedule");
+    const row = await this.getById(db, ws.id, id, true);
+    if (
+      !row ||
+      row.course_id !== params.courseId ||
+      row.weekday !== params.weekday ||
+      row.start_time !== params.startTime ||
+      row.end_time !== params.endTime ||
+      (params.sectionId ?? null) !== row.section_id
+    ) {
+      throw new Error("Failed to verify persisted class schedule");
+    }
     return row;
   },
 
-  async getById(db: D1Database, chatId: number, id: number): Promise<ClassScheduleRecord | null> {
+  async getById(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    id: number,
+    isWorkspaceId = false,
+  ): Promise<ClassScheduleRecord | null> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     return db
       .prepare(
-        `SELECT s.*, c.title AS course_title, c.slug AS course_slug, COALESCE(p.name, cp.name) AS professor_name
+        `SELECT s.*, c.title AS course_title, c.slug AS course_slug,
+                COALESCE(p.name, cp.name) AS professor_name,
+                sec.title AS section_title, sec.code AS section_code
          FROM class_schedules s
          JOIN courses c ON c.id = s.course_id
          LEFT JOIN professors p ON p.id = s.professor_id
          LEFT JOIN professors cp ON cp.id = c.professor_id
-         WHERE s.chat_id = ? AND s.id = ? AND s.is_active = 1`,
+         LEFT JOIN academic_sections sec ON sec.id = s.section_id
+         WHERE s.workspace_id = ? AND s.id = ? AND s.is_active = 1`,
       )
-      .bind(chatId, id)
+      .bind(ws.id, id)
       .first<ClassScheduleRecord>();
   },
 
-  async list(db: D1Database, chatId: number, weekday?: number): Promise<ClassScheduleRecord[]> {
-    const whereWeekday = weekday !== undefined ? `AND s.weekday = ?` : "";
-    const stmt = db.prepare(
-      `SELECT s.*, c.title AS course_title, c.slug AS course_slug, COALESCE(p.name, cp.name) AS professor_name
-       FROM class_schedules s
-       JOIN courses c ON c.id = s.course_id
-       LEFT JOIN professors p ON p.id = s.professor_id
-       LEFT JOIN professors cp ON cp.id = c.professor_id
-       WHERE s.chat_id = ? AND s.is_active = 1 AND c.is_active = 1 ${whereWeekday}
-       ORDER BY s.weekday ASC, s.start_time ASC`,
-    );
-    const bound = weekday !== undefined ? stmt.bind(chatId, weekday) : stmt.bind(chatId);
-    const res = await bound.all<ClassScheduleRecord>();
+  async list(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    options?: number | { weekday?: number; sectionId?: number | null; exactSectionOnly?: boolean; isWorkspaceId?: boolean },
+  ): Promise<ClassScheduleRecord[]> {
+    const opts = typeof options === "number" ? { weekday: options } : (options ?? {});
+    const ws = opts.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
+
+    const conds: string[] = ["s.workspace_id = ?", "s.is_active = 1", "c.is_active = 1"];
+    const args: unknown[] = [ws.id];
+
+    if (opts.weekday !== undefined) {
+      conds.push("s.weekday = ?");
+      args.push(opts.weekday);
+    }
+    if (opts.sectionId !== undefined && opts.sectionId !== null) {
+      if (opts.exactSectionOnly) {
+        conds.push("s.section_id = ?");
+        args.push(opts.sectionId);
+      } else {
+        conds.push("(s.section_id IS NULL OR s.section_id = ?)");
+        args.push(opts.sectionId);
+      }
+    }
+
+    const res = await db
+      .prepare(
+        `SELECT s.*, c.title AS course_title, c.slug AS course_slug,
+                COALESCE(p.name, cp.name) AS professor_name,
+                sec.title AS section_title, sec.code AS section_code
+         FROM class_schedules s
+         JOIN courses c ON c.id = s.course_id
+         LEFT JOIN professors p ON p.id = s.professor_id
+         LEFT JOIN professors cp ON cp.id = c.professor_id
+         LEFT JOIN academic_sections sec ON sec.id = s.section_id
+         WHERE ${conds.join(" AND ")}
+         ORDER BY s.weekday ASC, s.start_time ASC, s.section_id ASC`,
+      )
+      .bind(...args)
+      .all<ClassScheduleRecord>();
     return res.results;
   },
 
   async listAllActiveForAdvanceReminders(db: D1Database): Promise<
-    Array<ClassScheduleRecord & { group_timezone: string; class_reminder_minutes: number }>
+    Array<
+      ClassScheduleRecord & {
+        workspace_timezone: string;
+        class_reminder_minutes: number;
+        primary_telegram_chat_id: number | null;
+        section_telegram_chat_id: number | null;
+      }
+    >
   > {
     const res = await db
       .prepare(
-        `SELECT s.*, c.title AS course_title, c.slug AS course_slug, COALESCE(p.name, cp.name) AS professor_name,
-                g.timezone AS group_timezone, g.class_reminder_minutes
+        `SELECT s.*, c.title AS course_title, c.slug AS course_slug,
+                COALESCE(p.name, cp.name) AS professor_name,
+                sec.title AS section_title, sec.code AS section_code,
+                sec.telegram_chat_id AS section_telegram_chat_id,
+                w.timezone AS workspace_timezone, w.class_reminder_minutes, w.primary_telegram_chat_id
          FROM class_schedules s
-         JOIN groups g ON g.telegram_chat_id = s.chat_id
+         JOIN workspaces w ON w.id = s.workspace_id
          JOIN courses c ON c.id = s.course_id
          LEFT JOIN professors p ON p.id = s.professor_id
          LEFT JOIN professors cp ON cp.id = c.professor_id
-         WHERE g.is_authorized = 1 AND g.class_reminder_minutes > 0 AND s.is_active = 1 AND c.is_active = 1`,
+         LEFT JOIN academic_sections sec ON sec.id = s.section_id
+         WHERE w.class_reminder_minutes > 0 AND s.is_active = 1 AND c.is_active = 1`,
       )
-      .all<ClassScheduleRecord & { group_timezone: string; class_reminder_minutes: number }>();
+      .all<
+        ClassScheduleRecord & {
+          workspace_timezone: string;
+          class_reminder_minutes: number;
+          primary_telegram_chat_id: number | null;
+          section_telegram_chat_id: number | null;
+        }
+      >();
     return res.results;
   },
 
   async update(
     db: D1Database,
-    chatId: number,
+    scopeIdOrWorkspaceId: number,
     id: number,
     patch: {
       weekday?: number;
       startTime?: string;
       endTime?: string;
+      sectionId?: number | null;
       location?: string | null;
       notes?: string | null;
+      isWorkspaceId?: boolean;
     },
   ): Promise<boolean> {
+    const ws = patch.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const sets: string[] = ["updated_at = ?"];
     const args: unknown[] = [nowIso()];
     if (patch.weekday !== undefined) {
@@ -609,6 +1214,10 @@ export const ScheduleRepo = {
       sets.push("end_time = ?");
       args.push(patch.endTime);
     }
+    if (patch.sectionId !== undefined) {
+      sets.push("section_id = ?");
+      args.push(patch.sectionId);
+    }
     if (patch.location !== undefined) {
       sets.push("location = ?");
       args.push(patch.location);
@@ -617,18 +1226,28 @@ export const ScheduleRepo = {
       sets.push("notes = ?");
       args.push(patch.notes);
     }
-    args.push(chatId, id);
+    args.push(ws.id, id);
     const res = await db
-      .prepare(`UPDATE class_schedules SET ${sets.join(", ")} WHERE chat_id = ? AND id = ?`)
+      .prepare(`UPDATE class_schedules SET ${sets.join(", ")} WHERE workspace_id = ? AND id = ?`)
       .bind(...args)
       .run();
-    return (res.meta.changes ?? 0) === 1;
+    if ((res.meta.changes ?? 0) !== 1) return false;
+    const verified = await this.getById(db, ws.id, id, true);
+    return Boolean(verified);
   },
 
-  async delete(db: D1Database, chatId: number, id: number): Promise<boolean> {
+  async delete(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    id: number,
+    isWorkspaceId = false,
+  ): Promise<boolean> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const res = await db
-      .prepare(`UPDATE class_schedules SET is_active = 0, updated_at = ? WHERE chat_id = ? AND id = ?`)
-      .bind(nowIso(), chatId, id)
+      .prepare(`UPDATE class_schedules SET is_active = 0, updated_at = ? WHERE workspace_id = ? AND id = ?`)
+      .bind(nowIso(), ws.id, id)
       .run();
     return (res.meta.changes ?? 0) === 1;
   },
@@ -638,7 +1257,10 @@ export const AssignmentRepo = {
   async create(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
+      sectionId?: number | null;
+      visibilityScope?: VisibilityScope;
       courseId?: number | null;
       professorId?: number | null;
       recordType: RecordType;
@@ -656,18 +1278,25 @@ export const AssignmentRepo = {
       createdBy: number;
     },
   ): Promise<AssignmentRecord> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
+    const visibilityScope: VisibilityScope =
+      params.visibilityScope ?? (params.sectionId ? "section" : "shared");
+
     const res = await db
       .prepare(
         `INSERT INTO assignments (
-           chat_id, course_id, professor_id, record_type, title, description,
+           workspace_id, chat_id, section_id, visibility_scope, course_id, professor_id, record_type, title, description,
            course_name_cache, professor_name_cache, due_at_utc, has_explicit_time,
            timezone, source_message_id, source_chat_id, source_text,
            reminder_offsets_json, status, created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
+        params.sectionId ?? null,
+        visibilityScope,
         params.courseId ?? null,
         params.professorId ?? null,
         params.recordType,
@@ -688,42 +1317,61 @@ export const AssignmentRepo = {
       )
       .run();
 
-    const row = await this.getById(db, params.chatId, res.meta.last_row_id);
-    if (!row) throw new Error("Failed to create assignment");
+    const row = await this.getById(db, ws.id, res.meta.last_row_id, true);
+    if (!row || row.title !== params.title || row.workspace_id !== ws.id || (params.sectionId ?? null) !== row.section_id) {
+      throw new Error("Failed to verify persisted assignment");
+    }
     return row;
   },
 
-  async getById(db: D1Database, chatId: number, id: number): Promise<AssignmentRecord | null> {
+  async getById(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    id: number,
+    isWorkspaceId = false,
+  ): Promise<AssignmentRecord | null> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     return db
       .prepare(
-        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name, u.display_name AS creator_name
+        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name,
+                u.display_name AS creator_name, sec.title AS section_title
          FROM assignments a
          LEFT JOIN courses c ON c.id = a.course_id
          LEFT JOIN professors p ON p.id = a.professor_id
          LEFT JOIN professors cp ON cp.id = c.professor_id
          LEFT JOIN users u ON u.telegram_user_id = a.created_by
-         WHERE a.chat_id = ? AND a.id = ?`,
+         LEFT JOIN academic_sections sec ON sec.id = a.section_id
+         WHERE a.workspace_id = ? AND a.id = ?`,
       )
-      .bind(chatId, id)
+      .bind(ws.id, id)
       .first<AssignmentRecord>();
   },
 
   async list(
     db: D1Database,
-    chatId: number,
+    scopeIdOrWorkspaceId: number,
     options?: {
+      isWorkspaceId?: boolean;
       status?: AssignmentStatus | "all";
       courseId?: number;
       professorId?: number;
       createdBy?: number;
+      sectionId?: number | null;
+      viewerUserId?: number;
       fromUtc?: string;
       toUtc?: string;
       onlyWithDue?: boolean;
       limit?: number;
     },
   ): Promise<AssignmentRecord[]> {
-    const conds: string[] = ["a.chat_id = ?"];
-    const args: unknown[] = [chatId];
+    const ws = options?.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
+
+    const conds: string[] = ["a.workspace_id = ?"];
+    const args: unknown[] = [ws.id];
 
     if (options?.status && options.status !== "all") {
       conds.push("a.status = ?");
@@ -743,6 +1391,14 @@ export const AssignmentRepo = {
       conds.push("a.created_by = ?");
       args.push(options.createdBy);
     }
+    if (options?.sectionId !== undefined && options.sectionId !== null) {
+      conds.push("(a.section_id IS NULL OR a.section_id = ?)");
+      args.push(options.sectionId);
+    }
+    if (options?.viewerUserId !== undefined) {
+      conds.push("(a.visibility_scope != 'personal' OR a.created_by = ?)");
+      args.push(options.viewerUserId);
+    }
     if (options?.onlyWithDue) {
       conds.push("a.due_at_utc IS NOT NULL");
     }
@@ -760,12 +1416,14 @@ export const AssignmentRepo = {
 
     const res = await db
       .prepare(
-        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name, u.display_name AS creator_name
+        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name,
+                u.display_name AS creator_name, sec.title AS section_title
          FROM assignments a
          LEFT JOIN courses c ON c.id = a.course_id
          LEFT JOIN professors p ON p.id = a.professor_id
          LEFT JOIN professors cp ON cp.id = c.professor_id
          LEFT JOIN users u ON u.telegram_user_id = a.created_by
+         LEFT JOIN academic_sections sec ON sec.id = a.section_id
          WHERE ${conds.join(" AND ")}
          ORDER BY CASE WHEN a.due_at_utc IS NULL THEN 1 ELSE 0 END, a.due_at_utc ASC, a.created_at DESC
          LIMIT ?`,
@@ -775,46 +1433,93 @@ export const AssignmentRepo = {
     return res.results;
   },
 
-  async search(db: D1Database, chatId: number, query: string, limit = 10): Promise<AssignmentRecord[]> {
+  async search(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    query: string,
+    limit = 10,
+    options?: { isWorkspaceId?: boolean; sectionId?: number | null; viewerUserId?: number },
+  ): Promise<AssignmentRecord[]> {
+    const ws = options?.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const clean = normalizePersianText(query);
     const pattern = `%${clean}%`;
+
+    const conds: string[] = [
+      "a.workspace_id = ?",
+      "a.status != 'canceled'",
+      `(a.title LIKE ? OR COALESCE(a.description, '') LIKE ?
+        OR COALESCE(a.course_name_cache, '') LIKE ? OR COALESCE(c.title, '') LIKE ?
+        OR COALESCE(a.professor_name_cache, '') LIKE ? OR COALESCE(p.name, '') LIKE ?
+        OR COALESCE(a.source_text, '') LIKE ?)`,
+    ];
+    const args: unknown[] = [ws.id, pattern, pattern, pattern, pattern, pattern, pattern, pattern];
+
+    if (options?.sectionId !== undefined && options.sectionId !== null) {
+      conds.push("(a.section_id IS NULL OR a.section_id = ?)");
+      args.push(options.sectionId);
+    }
+    if (options?.viewerUserId !== undefined) {
+      conds.push("(a.visibility_scope != 'personal' OR a.created_by = ?)");
+      args.push(options.viewerUserId);
+    }
+    args.push(limit);
+
     const res = await db
       .prepare(
-        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name, u.display_name AS creator_name
+        `SELECT a.*, c.title AS course_title, COALESCE(p.name, cp.name) AS professor_name,
+                u.display_name AS creator_name, sec.title AS section_title
          FROM assignments a
          LEFT JOIN courses c ON c.id = a.course_id
          LEFT JOIN professors p ON p.id = a.professor_id
          LEFT JOIN professors cp ON cp.id = c.professor_id
          LEFT JOIN users u ON u.telegram_user_id = a.created_by
-         WHERE a.chat_id = ? AND a.status != 'canceled'
-           AND (
-             a.title LIKE ? OR COALESCE(a.description, '') LIKE ?
-             OR COALESCE(a.course_name_cache, '') LIKE ? OR COALESCE(c.title, '') LIKE ?
-             OR COALESCE(a.professor_name_cache, '') LIKE ? OR COALESCE(p.name, '') LIKE ?
-             OR COALESCE(a.source_text, '') LIKE ?
-           )
+         LEFT JOIN academic_sections sec ON sec.id = a.section_id
+         WHERE ${conds.join(" AND ")}
          ORDER BY a.created_at DESC
          LIMIT ?`,
       )
-      .bind(chatId, pattern, pattern, pattern, pattern, pattern, pattern, pattern, limit)
+      .bind(...args)
       .all<AssignmentRecord>();
     return res.results;
   },
 
-  async updateStatus(db: D1Database, chatId: number, id: number, status: AssignmentStatus): Promise<boolean> {
+  async updateStatus(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    id: number,
+    status: AssignmentStatus,
+    isWorkspaceId = false,
+  ): Promise<boolean> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const res = await db
-      .prepare(`UPDATE assignments SET status = ?, updated_at = ? WHERE chat_id = ? AND id = ?`)
-      .bind(status, nowIso(), chatId, id)
+      .prepare(`UPDATE assignments SET status = ?, updated_at = ? WHERE workspace_id = ? AND id = ?`)
+      .bind(status, nowIso(), ws.id, id)
       .run();
     return (res.meta.changes ?? 0) === 1;
   },
 
   async updateDueAndTitle(
     db: D1Database,
-    chatId: number,
+    scopeIdOrWorkspaceId: number,
     id: number,
-    patch: { title?: string; description?: string | null; dueAtUtc?: string | null; reminderOffsets?: number[] },
+    patch: {
+      title?: string;
+      description?: string | null;
+      dueAtUtc?: string | null;
+      hasExplicitTime?: boolean;
+      sectionId?: number | null;
+      visibilityScope?: VisibilityScope;
+      reminderOffsets?: number[];
+      isWorkspaceId?: boolean;
+    },
   ): Promise<boolean> {
+    const ws = patch.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const sets: string[] = ["updated_at = ?"];
     const args: unknown[] = [nowIso()];
     if (patch.title !== undefined) {
@@ -829,13 +1534,25 @@ export const AssignmentRepo = {
       sets.push("due_at_utc = ?");
       args.push(patch.dueAtUtc);
     }
+    if (patch.hasExplicitTime !== undefined) {
+      sets.push("has_explicit_time = ?");
+      args.push(patch.hasExplicitTime ? 1 : 0);
+    }
+    if (patch.sectionId !== undefined) {
+      sets.push("section_id = ?");
+      args.push(patch.sectionId);
+    }
+    if (patch.visibilityScope !== undefined) {
+      sets.push("visibility_scope = ?");
+      args.push(patch.visibilityScope);
+    }
     if (patch.reminderOffsets !== undefined) {
       sets.push("reminder_offsets_json = ?");
       args.push(JSON.stringify(patch.reminderOffsets));
     }
-    args.push(chatId, id);
+    args.push(ws.id, id);
     const res = await db
-      .prepare(`UPDATE assignments SET ${sets.join(", ")} WHERE chat_id = ? AND id = ?`)
+      .prepare(`UPDATE assignments SET ${sets.join(", ")} WHERE workspace_id = ? AND id = ?`)
       .bind(...args)
       .run();
     return (res.meta.changes ?? 0) === 1;
@@ -865,24 +1582,33 @@ export const ReminderRepo = {
     const dueMs = new Date(assignment.due_at_utc).getTime();
     const nowMs = new Date(nowUtc).getTime();
     const uniqueOffsets = Array.from(new Set(offsetsMinutes.filter((m) => Number.isFinite(m) && m > 0)));
+    const targetScope: ReminderTargetScope =
+      assignment.visibility_scope === "personal"
+        ? "personal"
+        : assignment.section_id
+          ? "section"
+          : "shared";
     const stmts: D1PreparedStatement[] = [];
 
     for (const offsetMin of uniqueOffsets) {
       const triggerMs = dueMs - offsetMin * 60_000;
-      // Only schedule reminders whose trigger time is in the future (or within a 2-minute grace window if deadline is >5 min away)
       if (triggerMs < nowMs - 120_000 || dueMs <= nowMs) continue;
       const effectiveTriggerIso = new Date(Math.max(triggerMs, nowMs)).toISOString();
       stmts.push(
         db
           .prepare(
             `INSERT OR IGNORE INTO reminders (
-               chat_id, assignment_id, class_schedule_id, reminder_type, title, message_text,
+               workspace_id, chat_id, section_id, target_scope,
+               assignment_id, class_schedule_id, reminder_type, title, message_text,
                offset_minutes, trigger_at_utc, occurrence_key, status, attempts, max_attempts,
                created_by, created_at, updated_at
-             ) VALUES (?, ?, NULL, 'assignment_offset', ?, NULL, ?, ?, NULL, 'pending', 0, 5, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, NULL, 'assignment_offset', ?, NULL, ?, ?, NULL, 'pending', 0, 5, ?, ?, ?)`,
           )
           .bind(
+            assignment.workspace_id,
             assignment.chat_id,
+            assignment.section_id,
+            targetScope,
             assignment.id,
             assignment.title,
             offsetMin,
@@ -902,7 +1628,10 @@ export const ReminderRepo = {
   async createCustomReminder(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
+      sectionId?: number | null;
+      targetScope?: ReminderTargetScope;
       title: string;
       messageText?: string | null;
       triggerAtUtc: string;
@@ -910,17 +1639,22 @@ export const ReminderRepo = {
       assignmentId?: number | null;
     },
   ): Promise<ReminderRecord> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     const res = await db
       .prepare(
         `INSERT INTO reminders (
-           chat_id, assignment_id, class_schedule_id, reminder_type, title, message_text,
+           workspace_id, chat_id, section_id, target_scope,
+           assignment_id, class_schedule_id, reminder_type, title, message_text,
            offset_minutes, trigger_at_utc, occurrence_key, status, attempts, max_attempts,
            created_by, created_at, updated_at
-         ) VALUES (?, ?, NULL, 'custom', ?, ?, NULL, ?, NULL, 'pending', 0, 5, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, NULL, 'custom', ?, ?, NULL, ?, NULL, 'pending', 0, 5, ?, ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
+        params.sectionId ?? null,
+        params.targetScope ?? (params.sectionId ? "section" : "auto"),
         params.assignmentId ?? null,
         params.title,
         params.messageText ?? null,
@@ -931,10 +1665,7 @@ export const ReminderRepo = {
       )
       .run();
 
-    const row = await db
-      .prepare(`SELECT * FROM reminders WHERE id = ?`)
-      .bind(res.meta.last_row_id)
-      .first<ReminderRecord>();
+    const row = await db.prepare(`SELECT * FROM reminders WHERE id = ?`).bind(res.meta.last_row_id).first<ReminderRecord>();
     if (!row) throw new Error("Failed to create reminder");
     return row;
   },
@@ -942,7 +1673,10 @@ export const ReminderRepo = {
   async tryCreateClassAdvanceReminder(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
+      sectionId?: number | null;
+      targetScope?: ReminderTargetScope;
       classScheduleId: number;
       title: string;
       messageText: string;
@@ -952,17 +1686,22 @@ export const ReminderRepo = {
       createdBy: number;
     },
   ): Promise<boolean> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     const res = await db
       .prepare(
         `INSERT OR IGNORE INTO reminders (
-           chat_id, assignment_id, class_schedule_id, reminder_type, title, message_text,
+           workspace_id, chat_id, section_id, target_scope,
+           assignment_id, class_schedule_id, reminder_type, title, message_text,
            offset_minutes, trigger_at_utc, occurrence_key, status, attempts, max_attempts,
            created_by, created_at, updated_at
-         ) VALUES (?, NULL, ?, 'class_advance', ?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, NULL, ?, 'class_advance', ?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
+        params.sectionId ?? null,
+        params.targetScope ?? (params.sectionId ? "section" : "shared"),
         params.classScheduleId,
         params.title,
         params.messageText,
@@ -997,42 +1736,75 @@ export const ReminderRepo = {
     return this.createAssignmentOffsetReminders(db, assignment, offsetsMinutes);
   },
 
-  async cancelById(db: D1Database, chatId: number, reminderId: number): Promise<boolean> {
+  async cancelById(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    reminderId: number,
+    isWorkspaceId = false,
+  ): Promise<boolean> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     const res = await db
       .prepare(
         `UPDATE reminders SET status = 'canceled', updated_at = ?
-         WHERE chat_id = ? AND id = ? AND status IN ('pending', 'failed')`,
+         WHERE workspace_id = ? AND id = ? AND status IN ('pending', 'failed')`,
       )
-      .bind(nowIso(), chatId, reminderId)
+      .bind(nowIso(), ws.id, reminderId)
       .run();
     return (res.meta.changes ?? 0) === 1;
   },
 
-  async getById(db: D1Database, chatId: number, reminderId: number): Promise<ReminderRecord | null> {
+  async getById(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    reminderId: number,
+    isWorkspaceId = false,
+  ): Promise<ReminderRecord | null> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     return db
-      .prepare(`SELECT * FROM reminders WHERE chat_id = ? AND id = ?`)
-      .bind(chatId, reminderId)
+      .prepare(`SELECT * FROM reminders WHERE workspace_id = ? AND id = ?`)
+      .bind(ws.id, reminderId)
       .first<ReminderRecord>();
   },
 
   async listPending(
     db: D1Database,
-    chatId: number,
-    options?: { createdBy?: number; limit?: number },
+    scopeIdOrWorkspaceId: number,
+    options?: { isWorkspaceId?: boolean; createdBy?: number; sectionId?: number | null; viewerUserId?: number; limit?: number },
   ): Promise<ReminderRecord[]> {
-    const whereUser = options?.createdBy !== undefined ? "AND created_by = ?" : "";
-    const stmt = db.prepare(
-      `SELECT * FROM reminders
-       WHERE chat_id = ? AND status IN ('pending', 'failed') ${whereUser}
-       ORDER BY trigger_at_utc ASC
-       LIMIT ?`,
-    );
-    const limit = options?.limit ?? 25;
-    const bound =
-      options?.createdBy !== undefined
-        ? stmt.bind(chatId, options.createdBy, limit)
-        : stmt.bind(chatId, limit);
-    const res = await bound.all<ReminderRecord>();
+    const ws = options?.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
+
+    const conds: string[] = ["workspace_id = ?", "status IN ('pending', 'failed')"];
+    const args: unknown[] = [ws.id];
+
+    if (options?.createdBy !== undefined) {
+      conds.push("created_by = ?");
+      args.push(options.createdBy);
+    }
+    if (options?.sectionId !== undefined && options.sectionId !== null) {
+      conds.push("(section_id IS NULL OR section_id = ?)");
+      args.push(options.sectionId);
+    }
+    if (options?.viewerUserId !== undefined) {
+      conds.push("(target_scope != 'personal' OR created_by = ?)");
+      args.push(options.viewerUserId);
+    }
+    args.push(options?.limit ?? 25);
+
+    const res = await db
+      .prepare(
+        `SELECT * FROM reminders
+         WHERE ${conds.join(" AND ")}
+         ORDER BY trigger_at_utc ASC
+         LIMIT ?`,
+      )
+      .bind(...args)
+      .all<ReminderRecord>();
     return res.results;
   },
 
@@ -1071,10 +1843,62 @@ export const ReminderRepo = {
     return (res.meta.changes ?? 0) === 1;
   },
 
+  async hasDeliveredToChat(db: D1Database, reminderId: number, targetChatId: number): Promise<boolean> {
+    const row = await db
+      .prepare(`SELECT 1 AS ok FROM reminder_deliveries WHERE reminder_id = ? AND chat_id = ? AND status = 'sent' LIMIT 1`)
+      .bind(reminderId, targetChatId)
+      .first<{ ok: number }>();
+    return Boolean(row?.ok);
+  },
+
+  async recordRecipientDelivery(
+    db: D1Database,
+    params: {
+      reminderId: number;
+      targetChatId: number;
+      recipientUserId?: number | null;
+      attemptNumber: number;
+      status: "sent" | "failed";
+      telegramMessageId?: number | null;
+      errorMessage?: string | null;
+      deliveredAtUtc: string;
+    },
+  ): Promise<void> {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO reminder_deliveries (
+           reminder_id, chat_id, recipient_user_id, attempt_number, status,
+           telegram_message_id, error_message, delivered_at_utc
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        params.reminderId,
+        params.targetChatId,
+        params.recipientUserId ?? null,
+        params.attemptNumber,
+        params.status,
+        params.telegramMessageId ?? null,
+        params.errorMessage ? params.errorMessage.slice(0, 500) : null,
+        params.deliveredAtUtc,
+      )
+      .run();
+  },
+
   async markCanceled(db: D1Database, reminderId: number, nowUtc: string): Promise<void> {
     await db
       .prepare(`UPDATE reminders SET status = 'canceled', locked_at_utc = NULL, updated_at = ? WHERE id = ?`)
       .bind(nowUtc, reminderId)
+      .run();
+  },
+
+  async markSentOnly(db: D1Database, reminderId: number, nowUtc: string, noteError?: string | null): Promise<void> {
+    await db
+      .prepare(
+        `UPDATE reminders
+         SET status = 'sent', sent_at_utc = ?, locked_at_utc = NULL, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(nowUtc, noteError ? noteError.slice(0, 500) : null, nowUtc, reminderId)
       .run();
   },
 
@@ -1084,7 +1908,10 @@ export const ReminderRepo = {
     nowUtc: string,
     telegramMessageId: number | null,
     attemptNumber: number,
+    targetChatId?: number,
+    recipientUserId?: number | null,
   ): Promise<void> {
+    const destChatId = targetChatId ?? reminder.chat_id ?? 0;
     await db.batch([
       db
         .prepare(
@@ -1095,10 +1922,10 @@ export const ReminderRepo = {
         .bind(nowUtc, nowUtc, reminder.id),
       db
         .prepare(
-          `INSERT INTO reminder_deliveries (reminder_id, chat_id, attempt_number, status, telegram_message_id, error_message, delivered_at_utc)
-           VALUES (?, ?, ?, 'sent', ?, NULL, ?)`,
+          `INSERT OR IGNORE INTO reminder_deliveries (reminder_id, chat_id, recipient_user_id, attempt_number, status, telegram_message_id, error_message, delivered_at_utc)
+           VALUES (?, ?, ?, ?, 'sent', ?, NULL, ?)`,
         )
-        .bind(reminder.id, reminder.chat_id, attemptNumber, telegramMessageId, nowUtc),
+        .bind(reminder.id, destChatId, recipientUserId ?? null, attemptNumber, telegramMessageId, nowUtc),
     ]);
   },
 
@@ -1109,7 +1936,10 @@ export const ReminderRepo = {
     nextRetryUtc: string | null,
     errorMsg: string,
     attemptNumber: number,
+    targetChatId?: number,
+    recipientUserId?: number | null,
   ): Promise<void> {
+    const destChatId = targetChatId ?? reminder.chat_id ?? 0;
     await db.batch([
       db
         .prepare(
@@ -1120,31 +1950,41 @@ export const ReminderRepo = {
         .bind(nextRetryUtc, errorMsg.slice(0, 500), nowUtc, reminder.id),
       db
         .prepare(
-          `INSERT INTO reminder_deliveries (reminder_id, chat_id, attempt_number, status, telegram_message_id, error_message, delivered_at_utc)
-           VALUES (?, ?, ?, 'failed', NULL, ?, ?)`,
+          `INSERT INTO reminder_deliveries (reminder_id, chat_id, recipient_user_id, attempt_number, status, telegram_message_id, error_message, delivered_at_utc)
+           VALUES (?, ?, ?, ?, 'failed', NULL, ?, ?)`,
         )
-        .bind(reminder.id, reminder.chat_id, attemptNumber, errorMsg.slice(0, 500), nowUtc),
+        .bind(reminder.id, destChatId, recipientUserId ?? null, attemptNumber, errorMsg.slice(0, 500), nowUtc),
     ]);
   },
 };
 
 export const MaterialAndUploadRepo = {
-  async findMaterialBySha256(db: D1Database, chatId: number, sha256: string): Promise<MaterialRecord | null> {
+  async findMaterialBySha256(
+    db: D1Database,
+    scopeIdOrWorkspaceId: number,
+    sha256: string,
+    isWorkspaceId = false,
+  ): Promise<MaterialRecord | null> {
+    const ws = isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
     return db
       .prepare(
         `SELECT m.*, c.title AS course_title
          FROM materials m
          LEFT JOIN courses c ON c.id = m.course_id
-         WHERE m.chat_id = ? AND m.sha256 = ? AND m.status = 'active'`,
+         WHERE m.workspace_id = ? AND m.sha256 = ? AND m.status = 'active'`,
       )
-      .bind(chatId, sha256)
+      .bind(ws.id, sha256)
       .first<MaterialRecord>();
   },
 
   async upsertMaterial(
     db: D1Database,
     params: {
-      chatId: number;
+      workspaceId?: number;
+      chatId?: number | null;
+      sectionId?: number | null;
       courseId?: number | null;
       courseSlug: string;
       categorySlug: string;
@@ -1166,18 +2006,21 @@ export const MaterialAndUploadRepo = {
       uploaderName: string;
     },
   ): Promise<MaterialRecord> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     await db
       .prepare(
         `INSERT OR IGNORE INTO materials (
-           chat_id, course_id, course_slug, category_slug, category_label, title, description,
+           workspace_id, chat_id, section_id, course_id, course_slug, category_slug, category_label, title, description,
            original_filename, sanitized_filename, mime_type, file_size, sha256,
            github_path, github_url, commit_sha, telegram_file_id, telegram_file_unique_id,
            source_message_id, uploader_id, uploader_name, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
       )
       .bind(
-        params.chatId,
+        ws.id,
+        params.chatId ?? ws.primary_telegram_chat_id ?? null,
+        params.sectionId ?? null,
         params.courseId ?? null,
         params.courseSlug,
         params.categorySlug,
@@ -1202,15 +2045,16 @@ export const MaterialAndUploadRepo = {
       )
       .run();
 
-    const row = await this.findMaterialBySha256(db, params.chatId, params.sha256);
+    const row = await this.findMaterialBySha256(db, ws.id, params.sha256, true);
     if (!row) throw new Error("Failed to insert or retrieve material");
     return row;
   },
 
   async searchMaterials(
     db: D1Database,
-    chatId: number,
+    scopeIdOrWorkspaceId: number,
     options?: {
+      isWorkspaceId?: boolean;
       query?: string;
       courseId?: number;
       categorySlug?: string;
@@ -1219,8 +2063,12 @@ export const MaterialAndUploadRepo = {
       limit?: number;
     },
   ): Promise<MaterialRecord[]> {
-    const conds: string[] = ["m.chat_id = ?", "m.status = 'active'"];
-    const args: unknown[] = [chatId];
+    const ws = options?.isWorkspaceId
+      ? await WorkspaceRepo.resolveForChat(db, null, scopeIdOrWorkspaceId)
+      : await WorkspaceRepo.resolveForChat(db, scopeIdOrWorkspaceId);
+
+    const conds: string[] = ["m.workspace_id = ?", "m.status = 'active'"];
+    const args: unknown[] = [ws.id];
 
     if (options?.courseId !== undefined) {
       conds.push("m.course_id = ?");
@@ -1268,7 +2116,9 @@ export const MaterialAndUploadRepo = {
     params: {
       id: string;
       idempotencyKey: string;
+      workspaceId?: number;
       chatId: number;
+      sectionId?: number | null;
       uploaderId: number;
       uploaderName: string;
       sourceMessageId: number;
@@ -1286,19 +2136,22 @@ export const MaterialAndUploadRepo = {
       status: UploadJobStatus;
     },
   ): Promise<{ job: UploadJobRecord; created: boolean }> {
+    const ws = await WorkspaceRepo.resolveForChat(db, params.chatId, params.workspaceId);
     const now = nowIso();
     const res = await db
       .prepare(
         `INSERT OR IGNORE INTO upload_jobs (
-           id, idempotency_key, chat_id, uploader_id, uploader_name, source_message_id, status_message_id,
+           id, idempotency_key, workspace_id, chat_id, section_id, uploader_id, uploader_name, source_message_id, status_message_id,
            telegram_file_id, telegram_file_unique_id, original_filename, mime_type, file_size,
            course_id, course_slug, category_slug, title, description, status, attempts, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .bind(
         params.id,
         params.idempotencyKey,
+        ws.id,
         params.chatId,
+        params.sectionId ?? null,
         params.uploaderId,
         params.uploaderName,
         params.sourceMessageId,
@@ -1406,10 +2259,7 @@ export const MaterialAndUploadRepo = {
       args.push(patch.errorMessage);
     }
     args.push(jobId);
-    await db
-      .prepare(`UPDATE upload_jobs SET ${sets.join(", ")} WHERE id = ?`)
-      .bind(...args)
-      .run();
+    await db.prepare(`UPDATE upload_jobs SET ${sets.join(", ")} WHERE id = ?`).bind(...args).run();
   },
 };
 

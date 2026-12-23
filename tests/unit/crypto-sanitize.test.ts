@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { hmacSha256Hex, timingSafeEqualStrings, verifyCallbackSignature } from "../../src/lib/crypto";
-import { sanitizeFilename, toSafeSlug, validateUploadMetadata } from "../../src/lib/sanitize";
+import {
+  isBackTriggerWord,
+  isCancelTriggerWord,
+  isStartTriggerWord,
+  parseFlexibleTime,
+  sanitizeFilename,
+  toSafeSlug,
+  validateUploadMetadata,
+} from "../../src/lib/sanitize";
 
 describe("Security, crypto, and filename sanitization", () => {
   it("compares strings in constant time", async () => {
@@ -73,5 +81,32 @@ describe("Security, crypto, and filename sanitization", () => {
       maxBytes: 20 * 1024 * 1024,
     });
     expect(okPdf.ok).toBe(true);
+  });
+
+  it("matches exact Goomba, Back, and Cancel trigger words cleanly without false positives", () => {
+    expect(isStartTriggerWord("گومبا")).toBe(true);
+    expect(isStartTriggerWord("  گومبا!  ")).toBe(true);
+    expect(isStartTriggerWord("ګومبا")).toBe(true);
+    expect(isStartTriggerWord("گومبایا")).toBe(false);
+    expect(isStartTriggerWord("سلام گومبا")).toBe(false);
+    expect(isStartTriggerWord("این گومبا چیه")).toBe(false);
+
+    expect(isCancelTriggerWord("انصراف")).toBe(true);
+    expect(isCancelTriggerWord("لغو!")).toBe(true);
+    expect(isCancelTriggerWord("لغو تکلیف شماره ۳")).toBe(false);
+
+    expect(isBackTriggerWord("بازگشت")).toBe(true);
+    expect(isBackTriggerWord("برگشت")).toBe(true);
+    expect(isBackTriggerWord("سلام")).toBe(false);
+  });
+
+  it("parses flexible Persian/English times and rejects invalid times cleanly", () => {
+    expect(parseFlexibleTime("۱۰:۳۰")).toEqual({ ok: true, hhmm: "10:30", minutesOfDay: 630 });
+    expect(parseFlexibleTime("10.30")).toEqual({ ok: true, hhmm: "10:30", minutesOfDay: 630 });
+    expect(parseFlexibleTime("۸ و نیم")).toEqual({ ok: true, hhmm: "08:30", minutesOfDay: 510 });
+    expect(parseFlexibleTime("۴ عصر")).toEqual({ ok: true, hhmm: "16:00", minutesOfDay: 960 });
+    expect(parseFlexibleTime("ساعت ۱۲:۰۰")).toEqual({ ok: true, hhmm: "12:00", minutesOfDay: 720 });
+    expect(parseFlexibleTime("99:99").ok).toBe(false);
+    expect(parseFlexibleTime("سلام").ok).toBe(false);
   });
 });

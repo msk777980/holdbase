@@ -11,7 +11,7 @@ import {
   zonedDateTimeToUtc,
 } from "../lib/jalali";
 import { normalizeLookupKey, normalizePersianText } from "../lib/sanitize";
-import type { CourseRecord, ProfessorRecord } from "../types";
+import type { AcademicSectionRecord, CourseRecord, ProfessorRecord } from "../types";
 
 export interface ParsedDateTimeResult {
   found: boolean;
@@ -32,6 +32,7 @@ export type ParsedIntentType =
   | "retrieval_query"
   | "create_assignment"
   | "create_reminder"
+  | "create_course_wizard"
   | "unknown";
 
 export interface ParsedPersianIntent {
@@ -44,6 +45,9 @@ export interface ParsedPersianIntent {
   courseHint: string | null;
   professor: ProfessorRecord | null;
   professorHint: string | null;
+  section: AcademicSectionRecord | null;
+  sectionScope: "section" | "shared" | null;
+  sectionPhrase: string | null;
   categorySlug: string | null;
   uploaderHint: string | null;
   queryKeywords: string | null;
@@ -463,7 +467,41 @@ function extractUploaderHint(norm: string): string | null {
   return null;
 }
 
-function cleanTaskTitle(norm: string, datePhrase?: string): string {
+export function detectSectionReference(
+  rawText: string,
+  sections: AcademicSectionRecord[],
+): { scope: "section" | "shared" | null; section: AcademicSectionRecord | null; phrase: string | null } {
+  const norm = normalizePersianText(rawText).toLowerCase();
+
+  const sharedMatch = norm.match(
+    /(?:برای\s+)?(?:هر\s*دو\s*گروه|هر\s*دو|همه\s*گروه‌ها|همه\s*گروه\s*ها|همه\s*دانشجو(?:یان|ها)|همه\s*کلاس|مشترک)/,
+  );
+  if (sharedMatch) {
+    return { scope: "shared", section: null, phrase: sharedMatch[0] };
+  }
+
+  for (const sec of sections) {
+    const cleanTitle = normalizePersianText(sec.title).toLowerCase();
+    if (norm.includes(cleanTitle)) {
+      return { scope: "section", section: sec, phrase: cleanTitle };
+    }
+    const numMatch = cleanTitle.match(/گروه\s*(\d+)/);
+    if (numMatch) {
+      const n = numMatch[1];
+      const wordMap: Record<string, string> = { "1": "یک|اول", "2": "دو|دوم", "3": "سه|سوم", "4": "چهار|چهارم" };
+      const alt = wordMap[n] ? `|${wordMap[n]}` : "";
+      const re = new RegExp(`(?:فقط\\s+|برای\\s+)?گروه\\s*(?:${n}${alt})\\b`);
+      const m = norm.match(re);
+      if (m) {
+        return { scope: "section", section: sec, phrase: m[0] };
+      }
+    }
+  }
+
+  return { scope: null, section: null, phrase: null };
+}
+
+function cleanTaskTitle(norm: string, datePhrase?: string, sectionPhrase?: string | null): string {
   let title = norm
     .replace(/^(?:یادآوری|یاداوری)\s*(?:بذار|بگذار|کن|ثبت کن)?\s*(?:برای|که)?/g, "")
     .replace(/^(?:استاد|دکتر)\s+[^\s،.!؟]+(?:\s+[^\s،.!؟]+)?\s*(?:گفته|گفت|فرمود|فرمودند|اعلام کرد|اعلام کرده)\s*(?:که)?/g, "")
@@ -471,6 +509,9 @@ function cleanTaskTitle(norm: string, datePhrase?: string): string {
 
   if (datePhrase) {
     title = title.replace(new RegExp(`(?:تا|برای|در)?\\s*${escapeRegex(datePhrase)}`, "g"), " ");
+  }
+  if (sectionPhrase) {
+    title = title.replace(new RegExp(escapeRegex(sectionPhrase), "g"), " ");
   }
 
   title = title
@@ -494,6 +535,7 @@ export function parsePersianIntent(
   context: {
     courses: CourseRecord[];
     professors: ProfessorRecord[];
+    sections?: AcademicSectionRecord[];
     timeZone?: string;
     now?: Date;
   },
@@ -504,6 +546,7 @@ export function parsePersianIntent(
 
   const course = matchCourseFromText(norm, context.courses);
   const profMatch = matchProfessorFromText(norm, context.professors);
+  const secMatch = detectSectionReference(norm, context.sections ?? []);
   const cat = detectCategoryFromText(norm);
   const courseHint = course?.title ?? extractCourseHintFromText(norm);
   const uploaderHint = extractUploaderHint(norm);
@@ -515,15 +558,42 @@ export function parsePersianIntent(
     recordType = "exam";
   } else if (/پروژه|تحقیق|ارائه|سمینار/.test(norm)) {
     recordType = "project";
-  } else if (/اطلاعیه|کنسل|لغو|تغییر ساعت|غایب|جبرانی/.test(norm) && !/تکلیف|تمرین|پروژه/.test(norm)) {
+  } else if (/اطلاعیه|کنسل|لغو|تغییر ساعت|غایب|جبرانی/.test(norm) && !/تکلیف|تکالیف|تمرین|پروژه/.test(norm)) {
     recordType = "announcement";
   }
 
   const isQuestion =
     /[؟?]$/.test(norm) ||
-    /\b(چی|چیه|چیست|چیا|کدومه|کدوم|کی|کیه|چه روزی|چند|آیا|بده|نشون بده|پیدا کن|بگو|آماده کنیم|گفته بود|داده بود|گذاشت)\b/.test(
+    /\b(چی|چیه|چیست|چیا|کدومه|کدوم|کی|کیه|چه روزی|چند|آیا|بده|نشون بده|پیدا کن|بگو|آماده کنیم|گفته بود|داده بود|گذاشت|داریم)\b/.test(
       norm,
     );
+
+  // 0. Course registration intent
+  if (
+    /(?:(?:اضافه|ثبت|تعریف|ایجاد)\s*(?:کردن\s*)?(?:یک\s+)?(?:درس|کلاس|برنامه کلاسی)|(?:درس|کلاس)\s*(?:جدید\s*)?(?:اضافه|ثبت|تعریف|ایجاد)\s*(?:کنم|کن|بکنم|شه|بشه|شود))/.test(
+      norm,
+    ) &&
+    !isQuestion
+  ) {
+    return {
+      type: "create_course_wizard",
+      confidence: "high",
+      recordType,
+      title: "",
+      description: null,
+      course,
+      courseHint,
+      professor: profMatch.professor,
+      professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
+      categorySlug: null,
+      uploaderHint: null,
+      queryKeywords: null,
+      dateResult,
+    };
+  }
 
   // 1. Schedule queries
   if (/امروز\s*(?:چه\s*)?(?:کلاس|کلاس‌هایی|کلاسهایی|کارهایی|برنامه)/.test(norm) || (/امروز/.test(norm) && /کلاس/.test(norm) && isQuestion)) {
@@ -537,6 +607,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -555,6 +628,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -573,6 +649,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -592,6 +671,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -601,7 +683,7 @@ export function parsePersianIntent(
 
   // 2. Material search queries
   const asksMaterial =
-    /(?:جزوه|فایل|اسلاید|نمونه سوال|رفرنس|کتاب|دستنویس)/.test(norm) &&
+    /(?:جزوه|جزوات|فایل|اسلاید|نمونه سوال|رفرنس|کتاب|دستنویس)/.test(norm) &&
     (isQuestion || /(?:پیدا کن|بده|بفرست|نشون بده|کدومه|کی گذاشت|آپلودشده|اپلود)/.test(norm));
 
   if (asksMaterial) {
@@ -615,6 +697,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -626,7 +711,7 @@ export function parsePersianIntent(
   // 3. Retrieval queries about assignments, announcements, deadlines, professor statements
   if (
     isQuestion &&
-    /(?:تکلیف|تمرین|پروژه|ددلاین|مهلت|اطلاعیه|امتحان|کوییز|جلسه قبل|چی گفته|داده بود|آماده کنیم|کارهایی داریم)/.test(norm)
+    /(?:تکلیف|تکالیف|تمرین|تمرینات|پروژه|ددلاین|مهلت|اطلاعیه|امتحان|امتحانات|کوییز|جلسه قبل|چی گفته|داده بود|آماده کنیم|کارهایی داریم)/.test(norm)
   ) {
     return {
       type: "retrieval_query",
@@ -638,6 +723,9 @@ export function parsePersianIntent(
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: cat?.slug ?? null,
       uploaderHint,
       queryKeywords: norm,
@@ -648,7 +736,7 @@ export function parsePersianIntent(
   // 4. Create reminder / assignment from natural language
   const hasReminderVerb = /(?:یادآوری|یاداوری|یادآور|ریمایندر)/.test(norm);
   const hasTaskVerb =
-    /(?:تکلیف|تمرین|پروژه|کوییز|امتحان|آزمون|تحویل|ارسال کنیم|ارسال کنید|بفرستید|انجام بدید|استاد.*گفته|دکتر.*گفته|استاد.*گفت|دکتر.*گفت|ددلاین|مهلت)/.test(
+    /(?:تکلیف|تکالیف|تمرین|پروژه|کوییز|امتحان|آزمون|تحویل|ارسال کنیم|ارسال کنید|بفرستید|انجام بدید|استاد.*گفته|دکتر.*گفته|استاد.*گفت|دکتر.*گفت|ددلاین|مهلت)/.test(
       norm,
     );
 
@@ -657,12 +745,15 @@ export function parsePersianIntent(
       type: "create_reminder",
       confidence: dateResult.found ? "high" : "medium",
       recordType,
-      title: cleanTaskTitle(norm, dateResult.matchedPhrase),
+      title: cleanTaskTitle(norm, dateResult.matchedPhrase, secMatch.phrase),
       description: norm,
       course,
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: null,
       uploaderHint: null,
       queryKeywords: null,
@@ -675,12 +766,15 @@ export function parsePersianIntent(
       type: "create_assignment",
       confidence: dateResult.found || course || profMatch.professor ? "high" : "medium",
       recordType,
-      title: cleanTaskTitle(norm, dateResult.matchedPhrase),
+      title: cleanTaskTitle(norm, dateResult.matchedPhrase, secMatch.phrase),
       description: norm,
       course,
       courseHint,
       professor: profMatch.professor,
       professorHint: profMatch.hint,
+      section: secMatch.section,
+      sectionScope: secMatch.scope,
+      sectionPhrase: secMatch.phrase,
       categorySlug: null,
       uploaderHint: null,
       queryKeywords: null,
@@ -698,6 +792,9 @@ export function parsePersianIntent(
     courseHint,
     professor: profMatch.professor,
     professorHint: profMatch.hint,
+    section: secMatch.section,
+    sectionScope: secMatch.scope,
+    sectionPhrase: secMatch.phrase,
     categorySlug: cat?.slug ?? null,
     uploaderHint,
     queryKeywords: norm,

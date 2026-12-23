@@ -1,22 +1,21 @@
 import {
   DEFAULT_MAX_TELEGRAM_DOWNLOAD_BYTES,
-  DEFAULT_REMINDER_OFFSETS_MINUTES,
   MATERIAL_CATEGORIES,
 } from "../config/constants";
 import {
   AssignmentRepo,
   BotConfigRepo,
-  ConversationStateRepo,
   CourseAndProfessorRepo,
+  GroupAndUserRepo,
   MaterialAndUploadRepo,
   ReminderRepo,
   ScheduleRepo,
 } from "../db/repositories";
-import { generateRandomTokenHex } from "../lib/crypto";
 import { formatJalaliDate, PERSIAN_WEEKDAYS } from "../lib/jalali";
 import { logger } from "../lib/logger";
 import {
   escapeHtml,
+  isStartTriggerWord,
   normalizePersianText,
   toPersianDigits,
   validateUploadMetadata,
@@ -30,11 +29,14 @@ import {
 } from "../nlp/persian-parser";
 import { TelegramApiClient } from "../telegram/api";
 import {
-  confirmDraftKeyboard,
   courseDetailKeyboard,
   coursesOverviewKeyboard,
   myTasksKeyboard,
+  scheduleMenuKeyboard,
+  sectionOnboardingKeyboard,
+  settingsMenuKeyboard,
   startMenuKeyboard,
+  tasksMenuKeyboard,
   uploadCategoryPickerKeyboard,
   uploadCoursePickerKeyboard,
   uploadOfferKeyboard,
@@ -48,7 +50,7 @@ import type {
   TelegramUpdate,
   UploadJobRecord,
 } from "../types";
-import { handleAdminCallback, handleAdminCommand, handleAdminWizardInput, handleSetupCommand } from "./admin-handlers";
+import { handleAdminCallback, handleAdminCommand, handleSetupCommand } from "./admin-handlers";
 import { authorizeAndSyncActor, enforceRateLimit, type AuthContext } from "./auth";
 import { dispatchMaterialUpload } from "./github-dispatch";
 import { formatReminderList } from "./reminder-engine";
@@ -57,27 +59,16 @@ import {
   buildWeeklyScheduleOverview,
   findNextClassSessionUtc,
   formatDeadlinesList,
+  formatSectionBadge,
 } from "./schedule-service";
-
-interface DraftAssignmentState {
-  token: string;
-  groupId: number;
-  recordType: "assignment" | "exam" | "project" | "announcement";
-  title: string;
-  description: string | null;
-  courseId: number | null;
-  courseNameCache: string | null;
-  professorId: number | null;
-  professorNameCache: string | null;
-  dueAtUtc: string | null;
-  hasExplicitTime: boolean;
-  timezone: string;
-  sourceMessageId: number;
-  sourceChatId: number;
-  sourceText: string;
-  offsetsMinutes: number[];
-  awaitingDateClarification?: boolean;
-}
+import { clearWizardSession, loadWizardSession } from "./wizard-engine";
+import {
+  handleWizardCallback,
+  handleWizardTextInput,
+  renderTaskConfirmationFromDraftCallback,
+  startAddCourseWizard,
+  startAddTaskWizard,
+} from "./wizard-handlers";
 
 export async function handleTelegramUpdate(
   update: TelegramUpdate,
@@ -108,13 +99,18 @@ export async function handleTelegramUpdate(
     chat: message.chat,
     fromUser: message.from,
     defaultTimezone: env.DEFAULT_TIMEZONE || "Asia/Tehran",
+    adminUserIds: env.ADMIN_USER_IDS,
   });
 
-  if (!auth.authorized || !auth.activeGroup) {
-    if (message.chat.type === "private" || cmdInfo?.command === "start" || cmdInfo?.command === "help") {
+  if (!auth.authorized) {
+    if (
+      auth.reason === "unauthorized_group" &&
+      !auth.isPrivateChat &&
+      (cmdInfo?.command === "start" || cmdInfo?.command === "help")
+    ) {
       await tg.sendMessage({
         chat_id: message.chat.id,
-        text: buildUnauthorizedMessage(auth.reason, message.chat.type),
+        text: "ℹ️ این گروه هنوز به دستیار آموزشی متصل نشده است.\nلطفاً یکی از مدیران گروه دستور <code>/setup</code> را ارسال کند.",
         parse_mode: "HTML",
         reply_to_message_id: message.message_id,
       });
@@ -122,11 +118,10 @@ export async function handleTelegramUpdate(
     return;
   }
 
-  const group = auth.activeGroup;
   const hasFile = Boolean(message.document || (message.photo && message.photo.length > 0));
   const rateAllowed = await enforceRateLimit(
     env.DB,
-    group.telegram_chat_id,
+    auth.workspace.id,
     auth.user.telegram_user_id,
     hasFile ? "upload" : "general",
   );
@@ -141,7 +136,6 @@ export async function handleTelegramUpdate(
     return;
   }
 
-  // Handle file upload (document or photo)
   if (hasFile) {
     await handleIncomingFileMessage({ env, tg, auth, message, originUrl, captionText: rawText });
     return;
@@ -149,34 +143,49 @@ export async function handleTelegramUpdate(
 
   if (!rawText) return;
 
-  // Handle slash commands
   if (cmdInfo) {
-    await handleCommand({ env, tg, auth, message, command: cmdInfo.command, argsText: cmdInfo.args, originUrl });
-    return;
-  }
-
-  // Check active conversation state (e.g. reply to bot clarification, /upload flow, admin wizard)
-  const activeState = await ConversationStateRepo.get(env.DB, message.chat.id, auth.user.telegram_user_id);
-  const botUsername = await getCachedBotUsername(env.DB, tg);
-  const isReplyToBot = Boolean(message.reply_to_message?.from?.is_bot);
-  const mentionsBot = Boolean(
-    botUsername && rawText.toLowerCase().includes(`@${botUsername.toLowerCase()}`),
-  );
-
-  if (activeState && (isReplyToBot || auth.isPrivateChat || mentionsBot)) {
-    const handled = await handleActiveStateInput({
+    await handleCommand({
       env,
       tg,
       auth,
       message,
-      stateType: activeState.state_type,
-      payloadJson: activeState.payload_json,
-      text: stripBotMention(rawText, botUsername),
+      command: cmdInfo.command,
+      argsText: cmdInfo.args,
+      originUrl,
+    });
+    return;
+  }
+
+  const botUsername = await getCachedBotUsername(env.DB, tg);
+  const cleanedText = stripBotMention(rawText, botUsername);
+
+  // Native start trigger: standalone "گومبا"
+  if (isStartTriggerWord(cleanedText)) {
+    await handleStartOrGoombaTrigger({ env, tg, auth, message, botUsername });
+    return;
+  }
+
+  // Always check active wizard state for this (chat_id, user_id) without requiring a Telegram reply!
+  const activeSession = await loadWizardSession<Record<string, unknown>>(
+    env.DB,
+    message.chat.id,
+    auth.user.telegram_user_id,
+  );
+  if (activeSession) {
+    const handled = await handleWizardTextInput({
+      env,
+      tg,
+      auth,
+      message,
+      text: cleanedText,
     });
     if (handled) return;
   }
 
-  const cleanedText = stripBotMention(rawText, botUsername);
+  const isReplyToBot = Boolean(message.reply_to_message?.from?.is_bot);
+  const mentionsBot = Boolean(
+    botUsername && rawText.toLowerCase().includes(`@${botUsername.toLowerCase()}`),
+  );
   const isDirectInteraction = auth.isPrivateChat || mentionsBot || isReplyToBot;
 
   await handleNaturalLanguageMessage({
@@ -189,6 +198,114 @@ export async function handleTelegramUpdate(
   });
 }
 
+async function handleStartOrGoombaTrigger(params: {
+  env: Env;
+  tg: TelegramApiClient;
+  auth: AuthContext;
+  message: TelegramMessage;
+  botUsername: string | null;
+  forceMenuEvenIfActive?: boolean;
+}): Promise<void> {
+  const { env, tg, auth, message, botUsername, forceMenuEvenIfActive } = params;
+
+  if (!forceMenuEvenIfActive) {
+    const active = await loadWizardSession<Record<string, unknown>>(
+      env.DB,
+      message.chat.id,
+      auth.user.telegram_user_id,
+    );
+    if (active) {
+      await tg.sendMessage({
+        chat_id: message.chat.id,
+        text: "⏳ شما در حال تکمیل یک مرحله نیمه‌تمام هستید. می‌خواهید ادامه دهید یا به منوی اصلی بروید؟",
+        reply_to_message_id: message.message_id,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "▶️ ادامه مرحله قبلی", callback_data: `wiz:back:${active.token}` },
+              { text: "🏠 منوی اصلی", callback_data: "nav:home" },
+            ],
+            [{ text: "❌ انصراف از عملیات", callback_data: `wiz:cancel:${active.token}` }],
+          ],
+        },
+      });
+      return;
+    }
+  }
+
+  if (auth.isPrivateChat && auth.member.section_id === null) {
+    await tg.sendMessage({
+      chat_id: message.chat.id,
+      text: [
+        `سلام <b>${escapeHtml(auth.user.display_name)}</b> 👋`,
+        "به <b>دستیار درسی دانشگاه</b> خوش اومدی!",
+        "",
+        "برای اینکه برنامه کلاس‌ها و تکالیف مربوط به خودت را ببینی:",
+        "",
+        "<b>شما دانشجوی کدوم گروه هستید؟</b>",
+      ].join("\n"),
+      parse_mode: "HTML",
+      reply_to_message_id: message.message_id,
+      reply_markup: sectionOnboardingKeyboard(auth.sections, auth.isAdmin),
+    });
+    return;
+  }
+
+  await tg.sendMessage({
+    chat_id: message.chat.id,
+    text: buildMainMenuText(auth),
+    parse_mode: "HTML",
+    reply_to_message_id: message.message_id,
+    reply_markup: startMenuKeyboard(auth, botUsername),
+  });
+}
+
+function buildMainMenuText(auth: AuthContext): string {
+  const secTitle = auth.member.section_title ?? (auth.isAdmin ? "همه گروه‌ها (مدیر)" : "انتخاب‌نشده");
+  const dmOk = Boolean(auth.user.private_chat_id && auth.user.dm_blocked === 0 && auth.user.dm_notifications_enabled === 1);
+  const dmStatus = auth.user.private_chat_id
+    ? dmOk
+      ? "✅ فعال"
+      : "🔕 خاموش/مسدود"
+    : "⚠️ برای دریافت پیام خصوصی، ربات را Start کنید";
+
+  const lines = [
+    `📚 <b>دستیار درسی شما</b> — خوش آمدید ${escapeHtml(auth.user.display_name)} 👋`,
+    "",
+    `👥 <b>گروه کلاسی شما:</b> ${escapeHtml(secTitle)}`,
+    `🔔 <b>یادآور خصوصی:</b> ${dmStatus}`,
+  ];
+  if (auth.isAdmin && !auth.workspace.primary_telegram_chat_id && auth.isPrivateChat) {
+    lines.push("🛠 <i>حالت پیکربندی قبل از گروه: می‌توانید از پنل مدیریت درس‌ها و برنامه را بسازید.</i>");
+  }
+  lines.push("", "از دکمه‌های زیر استفاده کنید یا سوالتان را به فارسی بنویسید:");
+  return lines.join("\n");
+}
+
+function buildSettingsText(auth: AuthContext): string {
+  const secTitle = auth.member.section_title ?? "هنوز انتخاب نشده";
+  const dmOk = Boolean(auth.user.private_chat_id && auth.user.dm_blocked === 0 && auth.user.dm_notifications_enabled === 1);
+  const dmLine = !auth.user.private_chat_id
+    ? "⚠️ پی‌وی هنوز فعال نشده (باید یک‌بار ربات را در خصوصی Start کنید)"
+    : auth.user.dm_blocked === 1
+      ? "🚫 ربات در پی‌وی مسدود شده (در پی‌وی /start بزنید)"
+      : dmOk
+        ? "✅ فعال"
+        : "🔕 موقتاً خاموش";
+  const lockNote =
+    !auth.isAdmin && (auth.workspace.section_change_locked === 1 || auth.member.section_locked === 1)
+      ? "\n🔒 تغییر گروه توسط مدیر قفل شده است."
+      : "\nمی‌توانید گروه کلاسی یا وضعیت یادآور خصوصی را تغییر دهید:";
+
+  return [
+    "⚙️ <b>تنظیمات کاربری</b>",
+    "",
+    `👥 <b>گروه کلاسی فعلی:</b> ${escapeHtml(secTitle)}`,
+    `📩 <b>اعلان‌های خصوصی:</b> ${dmLine}`,
+    lockNote,
+  ].join("\n");
+}
+
 async function handleCommand(params: {
   env: Env;
   tg: TelegramApiClient;
@@ -199,73 +316,92 @@ async function handleCommand(params: {
   originUrl: string;
 }): Promise<void> {
   const { env, tg, auth, message, command, argsText } = params;
-  const group = auth.activeGroup!;
-  const groupId = group.telegram_chat_id;
-  const tz = group.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const ws = auth.workspace;
+  const tz = ws.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const botUsername = await getCachedBotUsername(env.DB, tg);
+  const viewSectionId = auth.member.section_id ?? auth.telegramSection?.id ?? null;
+  const viewSectionTitle =
+    viewSectionId ? auth.sections.find((s) => s.id === viewSectionId)?.title ?? null : null;
 
   switch (command) {
     case "start": {
-      await tg.sendMessage({
-        chat_id: message.chat.id,
-        text: [
-          `سلام <b>${escapeHtml(auth.user.display_name)}</b> 👋`,
-          "من <b>دستیار آموزشی هوشمند کلاس</b> هستم.",
-          "",
-          "می‌توانید با زبان طبیعی فارسی یا از دکمه‌های زیر استفاده کنید:",
-          "• ثبت تکلیف و یادآوری (مثلاً: «استاد احمدی گفته تمرین صفحه ۲۵ رو تا هفته آینده تحویل بدید»)",
-          "• برنامه امروز، فردا و هفتگی کلاس‌ها",
-          "• جست‌وجوی تکالیف، اطلاعیه‌ها و جزوه‌ها",
-          "• ارسال فایل/عکس جزوه و آرشیو خودکار در گیت‌هاب",
-        ].join("\n"),
-        parse_mode: "HTML",
-        reply_to_message_id: message.message_id,
-        reply_markup: startMenuKeyboard(auth.isAdmin),
-      });
+      await handleStartOrGoombaTrigger({ env, tg, auth, message, botUsername });
       return;
     }
 
     case "help": {
       await tg.sendMessage({
         chat_id: message.chat.id,
-        text: buildHelpMessage(),
+        text: buildHelpMessage(auth.isAdmin),
         parse_mode: "HTML",
         reply_to_message_id: message.message_id,
+        reply_markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "nav:home" }]] },
+      });
+      return;
+    }
+
+    case "settings": {
+      await tg.sendMessage({
+        chat_id: message.chat.id,
+        text: buildSettingsText(auth),
+        parse_mode: "HTML",
+        reply_to_message_id: message.message_id,
+        reply_markup: settingsMenuKeyboard(auth),
       });
       return;
     }
 
     case "today": {
-      const text = await buildDayOverview(env.DB, groupId, tz, 0);
+      const text = await buildDayOverview(env.DB, ws.id, tz, 0, {
+        sectionId: viewSectionId,
+        sectionTitle: viewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "tomorrow": {
-      const text = await buildDayOverview(env.DB, groupId, tz, 1);
+      const text = await buildDayOverview(env.DB, ws.id, tz, 1, {
+        sectionId: viewSectionId,
+        sectionTitle: viewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "week":
     case "schedule": {
-      const text = await buildWeeklyScheduleOverview(env.DB, groupId, tz, command === "week");
+      const text = await buildWeeklyScheduleOverview(env.DB, ws.id, tz, command === "week", {
+        sectionId: viewSectionId,
+        sectionTitle: viewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "courses": {
-      const courses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
+      const courses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, {
+        activeOnly: true,
+        sectionId: auth.isAdmin ? null : viewSectionId,
+        isWorkspaceId: true,
+      });
       if (courses.length === 0) {
         await tg.sendMessage({
           chat_id: message.chat.id,
-          text: "📚 هنوز درسی ثبت نشده است. مدیر گروه می‌تواند از /admin درس‌ها را اضافه کند.",
+          text: auth.isAdmin
+            ? "📚 هنوز درسی ثبت نشده است. از دکمه «🛠 پنل مدیریت» -> «➕ افزودن درس و کلاس» درس اضافه کنید."
+            : "📚 هنوز درسی ثبت نشده است.",
           reply_to_message_id: message.message_id,
         });
         return;
       }
-      const lines = ["📚 <b>درس‌های ثبت‌شده کلاس:</b>", ""];
+      const lines = ["📚 <b>درس‌های ثبت‌شده:</b>", ""];
       for (const c of courses) {
-        lines.push(`• <b>${escapeHtml(c.title)}</b>${c.professor_name ? ` — 👨‍🏫 ${escapeHtml(c.professor_name)}` : ""}`);
+        const sec = c.section_title ? ` [${escapeHtml(c.section_title)}]` : "";
+        lines.push(`• <b>${escapeHtml(c.title)}</b>${sec}${c.professor_name ? ` — 👨‍🏫 ${escapeHtml(c.professor_name)}` : ""}`);
       }
       await tg.sendMessage({
         chat_id: message.chat.id,
@@ -278,7 +414,13 @@ async function handleCommand(params: {
     }
 
     case "deadlines": {
-      const list = await AssignmentRepo.list(env.DB, groupId, { status: "active", limit: 20 });
+      const list = await AssignmentRepo.list(env.DB, ws.id, {
+        isWorkspaceId: true,
+        status: "active",
+        sectionId: auth.isAdmin && !viewSectionId ? null : viewSectionId,
+        viewerUserId: auth.user.telegram_user_id,
+        limit: 20,
+      });
       await tg.sendMessage({
         chat_id: message.chat.id,
         text: formatDeadlinesList(list, tz),
@@ -289,13 +431,17 @@ async function handleCommand(params: {
     }
 
     case "mytasks": {
-      const tasks = await AssignmentRepo.list(env.DB, groupId, {
+      const tasks = await AssignmentRepo.list(env.DB, ws.id, {
+        isWorkspaceId: true,
         status: "active",
         createdBy: auth.isAdmin ? undefined : auth.user.telegram_user_id,
+        viewerUserId: auth.user.telegram_user_id,
         limit: 12,
       });
-      const reminders = await ReminderRepo.listPending(env.DB, groupId, {
+      const reminders = await ReminderRepo.listPending(env.DB, ws.id, {
+        isWorkspaceId: true,
         createdBy: auth.isAdmin ? undefined : auth.user.telegram_user_id,
+        viewerUserId: auth.user.telegram_user_id,
         limit: 10,
       });
 
@@ -311,7 +457,7 @@ async function handleCommand(params: {
         text: parts.join("\n"),
         parse_mode: "HTML",
         reply_to_message_id: message.message_id,
-        reply_markup: tasks.length > 0 ? myTasksKeyboard(tasks) : undefined,
+        reply_markup: myTasksKeyboard(tasks),
       });
       return;
     }
@@ -321,26 +467,27 @@ async function handleCommand(params: {
       if (trimmed) {
         const id = Number.parseInt(trimmed.replace(/^#/, ""), 10);
         if (Number.isFinite(id)) {
-          const item = await AssignmentRepo.getById(env.DB, groupId, id);
+          const item = await AssignmentRepo.getById(env.DB, ws.id, id, true);
           if (!item) {
             await tg.sendMessage({ chat_id: message.chat.id, text: "❌ رکوردی با این شناسه پیدا نشد.", reply_to_message_id: message.message_id });
             return;
           }
           if (!auth.isAdmin && item.created_by !== auth.user.telegram_user_id) {
-            await tg.sendMessage({ chat_id: message.chat.id, text: "⛔ فقط ثبت‌کننده یا مدیر گروه می‌تواند این مورد را لغو کند.", reply_to_message_id: message.message_id });
+            await tg.sendMessage({ chat_id: message.chat.id, text: "⛔ فقط ثبت‌کننده یا مدیر می‌تواند این مورد را لغو کند.", reply_to_message_id: message.message_id });
             return;
           }
-          await AssignmentRepo.updateStatus(env.DB, groupId, id, "canceled");
+          await AssignmentRepo.updateStatus(env.DB, ws.id, id, "canceled", true);
           await ReminderRepo.cancelPendingForAssignment(env.DB, id);
           await tg.sendMessage({ chat_id: message.chat.id, text: `✅ تکلیف #${id} و یادآورهای آن لغو شد.`, reply_to_message_id: message.message_id });
           return;
         }
       }
-      await ConversationStateRepo.clear(env.DB, message.chat.id, auth.user.telegram_user_id);
+      await clearWizardSession(env.DB, message.chat.id, auth.user.telegram_user_id);
       await tg.sendMessage({
         chat_id: message.chat.id,
-        text: "✅ عملیات جاری لغو شد.",
+        text: "✅ عملیات جاری بدون حذف اطلاعات قبلی لغو شد.",
         reply_to_message_id: message.message_id,
+        reply_markup: { inline_keyboard: [[{ text: "🏠 منوی اصلی", callback_data: "nav:home" }]] },
       });
       return;
     }
@@ -348,18 +495,13 @@ async function handleCommand(params: {
     case "task":
     case "remind": {
       if (!argsText) {
-        await ConversationStateRepo.set(
-          env.DB,
-          message.chat.id,
-          auth.user.telegram_user_id,
-          "awaiting_task_text",
-          { groupId },
-          message.message_id,
-        );
-        await tg.sendMessage({
-          chat_id: message.chat.id,
-          text: "📝 متن تکلیف یا یادآوری را به صورت فارسی بنویسید (برای لغو /cancel):\nمثال:\n«استاد احمدی گفته تمرین صفحه ۲۵ رو تا پنج‌شنبه ۱۰ دی ساعت ۱۸ تحویل بدید»",
-          reply_to_message_id: message.message_id,
+        await startAddTaskWizard({
+          db: env.DB,
+          tg,
+          auth,
+          chatId: message.chat.id,
+          replyToMessageId: message.message_id,
+          prefill: { guided: true, sourceMessageId: message.message_id, sourceChatId: message.chat.id },
         });
         return;
       }
@@ -377,8 +519,8 @@ async function handleCommand(params: {
 
     case "materials": {
       const mats = argsText
-        ? await MaterialAndUploadRepo.searchMaterials(env.DB, groupId, { query: argsText, limit: 10 })
-        : await MaterialAndUploadRepo.searchMaterials(env.DB, groupId, { limit: 10 });
+        ? await MaterialAndUploadRepo.searchMaterials(env.DB, ws.id, { query: argsText, limit: 10, isWorkspaceId: true })
+        : await MaterialAndUploadRepo.searchMaterials(env.DB, ws.id, { limit: 10, isWorkspaceId: true });
       await tg.sendMessage({
         chat_id: message.chat.id,
         text: formatMaterialsList(mats, tz, argsText ? `نتایج جست‌وجو برای «${argsText}»` : "آخرین جزوه‌ها و فایل‌های ثبت‌شده"),
@@ -390,22 +532,14 @@ async function handleCommand(params: {
     }
 
     case "upload": {
-      const courses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
-      await ConversationStateRepo.set(
-        env.DB,
-        message.chat.id,
-        auth.user.telegram_user_id,
-        "awaiting_upload_file",
-        { groupId, captionHint: argsText || null },
-        message.message_id,
-      );
+      const courses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, { activeOnly: true, isWorkspaceId: true });
+      await MaterialAndUploadRepo.searchMaterials(env.DB, ws.id, { limit: 1, isWorkspaceId: true });
       await tg.sendMessage({
         chat_id: message.chat.id,
         text: [
           "📤 <b>ارسال جزوه یا فایل درسی</b>",
-          "لطفاً فایل (PDF، تصویر، Word، PowerPoint و...) را همراه با کپشن یا در همین چت ارسال کنید.",
+          "کافی است فایل (PDF، تصویر، Word، PowerPoint و...) را همراه با کپشن (مثلاً نام درس) همینجا ارسال کنید.",
           courses.length > 0 ? `درس‌های موجود: ${courses.map((c) => escapeHtml(c.title)).join("، ")}` : "",
-          "برای انصراف /cancel را بزنید.",
         ]
           .filter(Boolean)
           .join("\n"),
@@ -445,7 +579,7 @@ async function handleCommand(params: {
       if (auth.isPrivateChat) {
         await tg.sendMessage({
           chat_id: message.chat.id,
-          text: "❓ دستور ناشناخته است. برای مشاهده دستورات /help را بزنید.",
+          text: "❓ دستور ناشناخته است. برای مشاهده منو /start یا /help را بزنید.",
           reply_to_message_id: message.message_id,
         });
       }
@@ -463,16 +597,20 @@ async function handleNaturalLanguageMessage(params: {
   forceCreate?: boolean;
 }): Promise<void> {
   const { env, tg, auth, message, text, isDirectInteraction, forceCreate } = params;
-  const group = auth.activeGroup!;
-  const groupId = group.telegram_chat_id;
-  const tz = group.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const ws = auth.workspace;
+  const tz = ws.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
 
   const [courses, professors] = await Promise.all([
-    CourseAndProfessorRepo.listCourses(env.DB, groupId),
-    CourseAndProfessorRepo.listProfessors(env.DB, groupId),
+    CourseAndProfessorRepo.listCourses(env.DB, ws.id, { activeOnly: true, isWorkspaceId: true }),
+    CourseAndProfessorRepo.listProfessors(env.DB, ws.id, true),
   ]);
 
-  let parsed = parsePersianIntent(text, { courses, professors, timeZone: tz });
+  let parsed = parsePersianIntent(text, {
+    courses,
+    professors,
+    sections: auth.sections,
+    timeZone: tz,
+  });
 
   if (parsed.type === "unknown" && forceCreate) {
     parsed = {
@@ -484,15 +622,14 @@ async function handleNaturalLanguageMessage(params: {
     };
   }
 
-  // Optional grounded Workers AI fallback ONLY when directed at the bot and deterministic parser returned unknown
   if (parsed.type === "unknown" && isDirectInteraction) {
     const aiOut = await tryAiExtractIntent(env, text, courses, professors);
     if (aiOut && aiOut.intent !== "unknown") {
       const matchedCourse = aiOut.course_name
-        ? await CourseAndProfessorRepo.findCourseByQuery(env.DB, groupId, aiOut.course_name)
+        ? await CourseAndProfessorRepo.findCourseByQuery(env.DB, ws.id, aiOut.course_name, true)
         : null;
       const matchedProf = aiOut.professor_name
-        ? await CourseAndProfessorRepo.findProfessorByQuery(env.DB, groupId, aiOut.professor_name)
+        ? await CourseAndProfessorRepo.findProfessorByQuery(env.DB, ws.id, aiOut.professor_name, true)
         : null;
       const aiDate = aiOut.deadline_text
         ? parsePersianDateTime(aiOut.deadline_text, tz)
@@ -513,69 +650,124 @@ async function handleNaturalLanguageMessage(params: {
     }
   }
 
-  // In group chat without direct mention/reply, ignore casual non-educational messages
   if (parsed.type === "unknown") {
     if (isDirectInteraction) {
       await tg.sendMessage({
         chat_id: message.chat.id,
-        text: "🤔 متوجه منظور دقیق نشدم. می‌توانید از /help یا نمونه‌های زیر استفاده کنید:\n• «تکلیف درس متن پایه چی بود؟»\n• «جزوه گرامر رو پیدا کن»\n• «امروز چه کلاس‌هایی داریم؟»\n• «استاد احمدی گفته تمرین صفحه ۲۵ رو تا پنج‌شنبه ۱۰ دی تحویل بدید»",
+        text: "🤔 متوجه منظور دقیق نشدم. می‌توانید /start بزنید یا جمله‌ای مثل زیر بنویسید:\n• «تکالیف ما چیه؟»\n• «برنامه هفتگی ما چیه؟»\n• «استاد احمدی گفته تمرین صفحه ۲۵ رو تا شنبه تحویل بدیم»",
         reply_to_message_id: message.message_id,
       });
     }
     return;
   }
 
-  // Route parsed intents
+  const resolvedViewSectionId = resolveEffectiveSectionIdForQuery(auth, parsed);
+  const resolvedViewSectionTitle = resolvedViewSectionId
+    ? auth.sections.find((s) => s.id === resolvedViewSectionId)?.title ?? null
+    : null;
+
   switch (parsed.type) {
+    case "create_course_wizard": {
+      if (!auth.isAdmin) {
+        if (isDirectInteraction) {
+          await tg.sendMessage({
+            chat_id: message.chat.id,
+            text: "⛔ افزودن یا ویرایش درس‌ها فقط برای مدیران مجاز است.",
+            reply_to_message_id: message.message_id,
+          });
+        }
+        return;
+      }
+      await startAddCourseWizard({
+        db: env.DB,
+        tg,
+        auth,
+        chatId: message.chat.id,
+        replyToMessageId: message.message_id,
+        prefill: parsed.sectionScope
+          ? {
+              sectionScope: parsed.sectionScope,
+              sectionId: parsed.section?.id ?? null,
+              sectionLabel: parsed.section?.title ?? (auth.sections.length === 2 ? "هر دو گروه" : "همه گروه‌ها"),
+            }
+          : undefined,
+      });
+      return;
+    }
+
     case "schedule_today": {
-      const out = await buildDayOverview(env.DB, groupId, tz, 0);
+      const out = await buildDayOverview(env.DB, ws.id, tz, 0, {
+        sectionId: resolvedViewSectionId,
+        sectionTitle: resolvedViewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text: out, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "schedule_tomorrow": {
-      const out = await buildDayOverview(env.DB, groupId, tz, 1);
+      const out = await buildDayOverview(env.DB, ws.id, tz, 1, {
+        sectionId: resolvedViewSectionId,
+        sectionTitle: resolvedViewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text: out, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "schedule_week": {
-      const out = await buildWeeklyScheduleOverview(env.DB, groupId, tz, true);
+      const out = await buildWeeklyScheduleOverview(env.DB, ws.id, tz, true, {
+        sectionId: resolvedViewSectionId,
+        sectionTitle: resolvedViewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
       await tg.sendMessage({ chat_id: message.chat.id, text: out, parse_mode: "HTML", reply_to_message_id: message.message_id });
       return;
     }
 
     case "schedule_query": {
-      await handleScheduleSpecificQuery(env.DB, tg, message, groupId, parsed);
+      await handleScheduleSpecificQuery(env.DB, tg, message, ws.id, resolvedViewSectionId, parsed);
       return;
     }
 
     case "material_search": {
-      await handleMaterialSearchQuery(env.DB, tg, message, groupId, tz, parsed);
+      await handleMaterialSearchQuery(env.DB, tg, message, ws.id, tz, parsed);
       return;
     }
 
     case "retrieval_query": {
-      await handleRetrievalQuery(env.DB, tg, message, groupId, tz, parsed);
+      await handleRetrievalQuery(env.DB, tg, auth, message, tz, resolvedViewSectionId, parsed);
       return;
     }
 
     case "create_assignment":
     case "create_reminder": {
-      await initiateAssignmentConfirmation({ env, tg, auth, message, parsed, rawText: text });
+      await initiateAssignmentWizard({ env, tg, auth, message, parsed, rawText: text });
       return;
     }
   }
+}
+
+function resolveEffectiveSectionIdForQuery(auth: AuthContext, parsed: ParsedPersianIntent): number | null {
+  // Admins can ask explicitly for any section or all sections
+  if (auth.isAdmin) {
+    if (parsed.sectionScope === "shared") return null;
+    if (parsed.sectionScope === "section" && parsed.section) return parsed.section.id;
+    return auth.member.section_id ?? auth.telegramSection?.id ?? null;
+  }
+  // Students strictly see their own assigned section + shared items (never another section!)
+  return auth.member.section_id ?? auth.telegramSection?.id ?? null;
 }
 
 async function handleScheduleSpecificQuery(
   db: D1Database,
   tg: TelegramApiClient,
   message: TelegramMessage,
-  groupId: number,
+  workspaceId: number,
+  sectionId: number | null,
   parsed: ParsedPersianIntent,
 ): Promise<void> {
-  const all = await ScheduleRepo.list(db, groupId);
+  const all = await ScheduleRepo.list(db, workspaceId, { sectionId, isWorkspaceId: true });
   const filtered = all.filter((s) => {
     if (parsed.course && s.course_id === parsed.course.id) return true;
     if (parsed.professor && s.professor_id === parsed.professor.id) return true;
@@ -587,7 +779,7 @@ async function handleScheduleSpecificQuery(
   if (filtered.length === 0) {
     await tg.sendMessage({
       chat_id: message.chat.id,
-      text: "📭 رکورد تاییدشده‌ای برای این کلاس در برنامه هفتگی ثبت نشده است. می‌توانید با /week برنامه کامل را ببینید.",
+      text: "📭 رکورد تاییدشده‌ای برای این کلاس در برنامه هفتگی ثبت نشده است. با /week برنامه کامل را ببینید.",
       reply_to_message_id: message.message_id,
     });
     return;
@@ -595,8 +787,9 @@ async function handleScheduleSpecificQuery(
 
   const lines = ["🎓 <b>زمان برگزاری کلاس‌های یافت‌شده:</b>", ""];
   for (const s of filtered) {
+    const secTag = s.section_title ? ` [${escapeHtml(s.section_title)}]` : "";
     lines.push(
-      `• <b>${escapeHtml(s.course_title ?? "درس")}</b>${s.professor_name ? ` (استاد ${escapeHtml(s.professor_name)})` : ""}: <b>${PERSIAN_WEEKDAYS[s.weekday]}</b>، ساعت ${toPersianDigits(s.start_time)} تا ${toPersianDigits(s.end_time)}${s.location ? ` — 📍 ${escapeHtml(s.location)}` : ""}`,
+      `• <b>${escapeHtml(s.course_title ?? "درس")}</b>${secTag}${s.professor_name ? ` (استاد ${escapeHtml(s.professor_name)})` : ""}: <b>${PERSIAN_WEEKDAYS[s.weekday]}</b>، ساعت ${toPersianDigits(s.start_time)} تا ${toPersianDigits(s.end_time)}`,
     );
   }
   await tg.sendMessage({ chat_id: message.chat.id, text: lines.join("\n"), parse_mode: "HTML", reply_to_message_id: message.message_id });
@@ -606,19 +799,21 @@ async function handleMaterialSearchQuery(
   db: D1Database,
   tg: TelegramApiClient,
   message: TelegramMessage,
-  groupId: number,
+  workspaceId: number,
   tz: string,
   parsed: ParsedPersianIntent,
 ): Promise<void> {
   let results: MaterialRecord[] = [];
   if (parsed.wantsRecent) {
-    results = await MaterialAndUploadRepo.searchMaterials(db, groupId, {
+    results = await MaterialAndUploadRepo.searchMaterials(db, workspaceId, {
+      isWorkspaceId: true,
       courseId: parsed.course?.id,
       categorySlug: parsed.categorySlug ?? undefined,
       limit: 8,
     });
   } else {
-    results = await MaterialAndUploadRepo.searchMaterials(db, groupId, {
+    results = await MaterialAndUploadRepo.searchMaterials(db, workspaceId, {
+      isWorkspaceId: true,
       courseId: parsed.course?.id,
       categorySlug: parsed.categorySlug ?? undefined,
       uploaderNameQuery: parsed.uploaderHint ?? undefined,
@@ -626,16 +821,20 @@ async function handleMaterialSearchQuery(
     });
 
     if (results.length === 0 && parsed.courseHint) {
-      results = await MaterialAndUploadRepo.searchMaterials(db, groupId, {
+      results = await MaterialAndUploadRepo.searchMaterials(db, workspaceId, {
+        isWorkspaceId: true,
         query: parsed.courseHint,
         limit: 10,
       });
     }
     if (results.length === 0 && parsed.queryKeywords) {
-      // Extract meaningful keywords (excluding stop words)
       const kw = extractSearchTerm(parsed.queryKeywords);
       if (kw) {
-        results = await MaterialAndUploadRepo.searchMaterials(db, groupId, { query: kw, limit: 10 });
+        results = await MaterialAndUploadRepo.searchMaterials(db, workspaceId, {
+          isWorkspaceId: true,
+          query: kw,
+          limit: 10,
+        });
       }
     }
   }
@@ -643,7 +842,7 @@ async function handleMaterialSearchQuery(
   if (results.length === 0) {
     await tg.sendMessage({
       chat_id: message.chat.id,
-      text: "📭 فایل یا جزوه تاییدشده‌ای مطابق درخواست شما در مخزن ثبت نشده است. با /materials می‌توانید همه فایل‌ها را ببینید.",
+      text: "📭 فایل یا جزوه تاییدشده‌ای مطابق درخواست شما در مخزن ثبت نشده است. با /materials همه فایل‌ها را ببینید.",
       reply_to_message_id: message.message_id,
     });
     return;
@@ -661,53 +860,80 @@ async function handleMaterialSearchQuery(
 async function handleRetrievalQuery(
   db: D1Database,
   tg: TelegramApiClient,
+  auth: AuthContext,
   message: TelegramMessage,
-  groupId: number,
   tz: string,
+  sectionId: number | null,
   parsed: ParsedPersianIntent,
 ): Promise<void> {
+  const wsId = auth.workspace.id;
+  const viewerId = auth.user.telegram_user_id;
   let records: AssignmentRecord[] = [];
 
   if (parsed.course || parsed.professor) {
-    records = await AssignmentRepo.list(db, groupId, {
+    records = await AssignmentRepo.list(db, wsId, {
+      isWorkspaceId: true,
       status: "all",
       courseId: parsed.course?.id,
       professorId: parsed.professor?.id,
+      sectionId,
+      viewerUserId: viewerId,
       limit: 10,
     });
   }
 
   if (records.length === 0 && (parsed.courseHint || parsed.professorHint)) {
     const q = parsed.courseHint ?? parsed.professorHint ?? "";
-    records = await AssignmentRepo.search(db, groupId, q, 10);
+    records = await AssignmentRepo.search(db, wsId, q, 10, {
+      isWorkspaceId: true,
+      sectionId,
+      viewerUserId: viewerId,
+    });
   }
 
   if (records.length === 0 && parsed.queryKeywords) {
     const kw = extractSearchTerm(parsed.queryKeywords);
     if (kw) {
-      records = await AssignmentRepo.search(db, groupId, kw, 10);
+      records = await AssignmentRepo.search(db, wsId, kw, 10, {
+        isWorkspaceId: true,
+        sectionId,
+        viewerUserId: viewerId,
+      });
+    } else {
+      // Broad query like "تکالیف ما چیه؟" -> list active assignments for user's section + shared!
+      records = await AssignmentRepo.list(db, wsId, {
+        isWorkspaceId: true,
+        status: "active",
+        sectionId,
+        viewerUserId: viewerId,
+        limit: 10,
+      });
     }
   }
 
   if (records.length === 0) {
     await tg.sendMessage({
       chat_id: message.chat.id,
-      text: "📭 رکورد تاییدشده‌ای در پایگاه داده برای این پرسش ثبت نشده است.\nاگر مورد جدیدی از طرف استاد اعلام شده، می‌توانید آن را ارسال کنید تا ثبت و یادآوری شود.",
+      text: "📭 رکورد تاییدشده‌ای در پایگاه داده برای گروه شما ثبت نشده است.\nاگر تکلیف جدیدی دارید، کافی است بنویسید تا ثبت و یادآوری شود.",
       reply_to_message_id: message.message_id,
     });
     return;
   }
 
-  const lines = ["🔎 <b>اطلاعات ثبت‌شده در پایگاه داده:</b>", ""];
+  const secNote = sectionId
+    ? ` (${escapeHtml(auth.sections.find((s) => s.id === sectionId)?.title ?? "")} و مشترک)`
+    : "";
+  const lines = [`🔎 <b>اطلاعات ثبت‌شده در پایگاه داده${secNote}:</b>`, ""];
   for (const r of records.slice(0, 6)) {
     const course = r.course_title || r.course_name_cache || "عمومی";
     const prof = r.professor_name || r.professor_name_cache || "نامشخص";
+    const secLabel = r.visibility_scope === "personal" ? "شخصی" : formatSectionBadge(r.section_title);
     const due = r.due_at_utc ? formatJalaliDate(r.due_at_utc, tz, true) : "ندارد";
     const created = formatJalaliDate(r.created_at, tz, true);
     const statusBadge = r.status === "active" ? "🟢 فعال" : r.status === "completed" ? "✅ انجام‌شده" : r.status === "expired" ? "⌛ منقضی" : "❌ لغو";
     lines.push(
       `• <code>#${r.id}</code> <b>${escapeHtml(r.title)}</b> [${statusBadge}]`,
-      `  📚 درس: ${escapeHtml(course)} | 👨‍🏫 استاد: ${escapeHtml(prof)}`,
+      `  📚 درس: ${escapeHtml(course)} | 👥 گروه: ${escapeHtml(secLabel)} | 👨‍🏫 استاد: ${escapeHtml(prof)}`,
       `  📅 مهلت: ${escapeHtml(due)}`,
       `  👤 ثبت‌شده توسط: ${escapeHtml(r.creator_name ?? String(r.created_by))} در ${escapeHtml(created)}`,
     );
@@ -724,7 +950,7 @@ async function handleRetrievalQuery(
   });
 }
 
-async function initiateAssignmentConfirmation(params: {
+async function initiateAssignmentWizard(params: {
   env: Env;
   tg: TelegramApiClient;
   auth: AuthContext;
@@ -733,258 +959,67 @@ async function initiateAssignmentConfirmation(params: {
   rawText: string;
 }): Promise<void> {
   const { env, tg, auth, message, parsed, rawText } = params;
-  const group = auth.activeGroup!;
-  const groupId = group.telegram_chat_id;
-  const tz = group.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const ws = auth.workspace;
+  const tz = ws.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
 
-  // Link course from professor if only professor matched and professor has 1 course
   let resolvedCourse: CourseRecord | null = parsed.course;
   if (!resolvedCourse && parsed.professor) {
-    const allCourses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
+    const allCourses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, { activeOnly: true, isWorkspaceId: true });
     const profCourses = allCourses.filter((c) => c.professor_id === parsed.professor!.id);
     if (profCourses.length === 1) resolvedCourse = profCourses[0];
   }
+
+  const explicitSectionId = parsed.sectionScope === "section" ? (parsed.section?.id ?? null) : null;
+  const defaultSectionId = auth.member.section_id ?? auth.telegramSection?.id ?? null;
+  const effectiveSectionId =
+    parsed.sectionScope === "shared" ? null : (explicitSectionId ?? defaultSectionId);
 
   let dueAtUtc = parsed.dateResult.dueAtUtc;
   let ambiguityReason = parsed.dateResult.reasonFa;
 
   if (parsed.dateResult.needsNextClassSession && resolvedCourse) {
-    const nextSession = await findNextClassSessionUtc(env.DB, groupId, resolvedCourse.id, tz);
+    const nextSession = await findNextClassSessionUtc(env.DB, ws.id, resolvedCourse.id, tz, effectiveSectionId);
     if (nextSession) {
       dueAtUtc = nextSession;
-      ambiguityReason = "تاریخ بر اساس زمان جلسه بعدی این درس در برنامه هفتگی محاسبه شد. لطفاً تایید کنید.";
+      ambiguityReason = "تاریخ بر اساس جلسه بعدی این درس در برنامه کلاسی محاسبه شد. لطفاً تایید کنید.";
     } else {
-      ambiguityReason = "جلسه‌ای برای این درس در برنامه هفتگی پیدا نشد. لطفاً تاریخ دقیق را وارد کنید (مثلاً: ۱۰ دی ساعت ۱۸).";
+      ambiguityReason = "جلسه‌ای برای این درس در برنامه کلاسی پیدا نشد. لطفاً تاریخ دقیق را وارد کنید.";
     }
   }
 
-  let defaultOffsets: number[] = [...DEFAULT_REMINDER_OFFSETS_MINUTES];
-  try {
-    const parsedOffsets = JSON.parse(group.default_reminder_offsets_json) as number[];
-    if (Array.isArray(parsedOffsets) && parsedOffsets.length > 0) defaultOffsets = parsedOffsets;
-  } catch {
-    // keep defaults
-  }
+  const isPrivateOnlyUser = !auth.isAdmin && !auth.isGroupVerified && ws.allow_private_registration === 0;
+  const sectionScope = isPrivateOnlyUser
+    ? "personal"
+    : parsed.sectionScope === "shared"
+      ? "shared"
+      : effectiveSectionId
+        ? "section"
+        : "shared";
 
-  const token = generateRandomTokenHex(4);
-  const draft: DraftAssignmentState = {
-    token,
-    groupId,
-    recordType: parsed.recordType,
-    title: parsed.title || rawText.slice(0, 100),
-    description: rawText,
-    courseId: resolvedCourse?.id ?? null,
-    courseNameCache: resolvedCourse?.title ?? parsed.courseHint,
-    professorId: parsed.professor?.id ?? resolvedCourse?.professor_id ?? null,
-    professorNameCache: parsed.professor?.name ?? resolvedCourse?.professor_name ?? parsed.professorHint,
-    dueAtUtc,
-    hasExplicitTime: parsed.dateResult.hasExplicitTime,
-    timezone: tz,
-    sourceMessageId: message.message_id,
-    sourceChatId: message.chat.id,
-    sourceText: rawText.slice(0, 400),
-    offsetsMinutes: defaultOffsets,
-    awaitingDateClarification: !dueAtUtc && parsed.recordType !== "announcement",
-  };
-
-  if (draft.awaitingDateClarification) {
-    await ConversationStateRepo.set(
-      env.DB,
-      message.chat.id,
-      auth.user.telegram_user_id,
-      "clarify_draft_date",
-      draft,
-      message.message_id,
-    );
-    await tg.sendMessage({
-      chat_id: message.chat.id,
-      text: [
-        "❓ <b>برای ثبت دقیق تکلیف و یادآور، زمان مهلت مشخص نیست:</b>",
-        `📝 موضوع تشخیص‌داده‌شده: <b>${escapeHtml(draft.title)}</b>`,
-        draft.courseNameCache ? `📚 درس: ${escapeHtml(draft.courseNameCache)}` : "",
-        "",
-        ambiguityReason ? `⚠️ ${escapeHtml(ambiguityReason)}` : "لطفاً تاریخ و ساعت دقیق تحویل را در پاسخ همین پیام بنویسید (مثلاً: <code>پنج‌شنبه ۱۰ دی ساعت ۱۸</code> یا <code>۱۴۰۵/۱۰/۱۰</code>)، یا اگر بدون مهلت است /cancel بزنید.",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      parse_mode: "HTML",
-      reply_to_message_id: message.message_id,
-    });
-    return;
-  }
-
-  await ConversationStateRepo.set(
-    env.DB,
-    message.chat.id,
-    auth.user.telegram_user_id,
-    "confirm_draft_assignment",
-    draft,
-    message.message_id,
-  );
-
-  await tg.sendMessage({
-    chat_id: message.chat.id,
-    text: formatDraftPreviewHtml(draft, ambiguityReason),
-    parse_mode: "HTML",
-    reply_to_message_id: message.message_id,
-    reply_markup: confirmDraftKeyboard(token),
-  });
-}
-
-function formatDraftPreviewHtml(draft: DraftAssignmentState, note?: string): string {
-  const dueStr = draft.dueAtUtc
-    ? formatJalaliDate(draft.dueAtUtc, draft.timezone, true)
-    : "بدون مهلت مشخص";
-  const hoursStr = draft.offsetsMinutes.map((m) => toPersianDigits(Math.round(m / 60))).join(" و ");
-
-  const lines = [
-    "📋 <b>پیش‌نمایش ثبت تکلیف / یادآوری (لطفاً تایید کنید)</b>",
-    "",
-    `📚 <b>درس:</b> ${escapeHtml(draft.courseNameCache ?? "عمومی / نامشخص")}`,
-    `👨‍🏫 <b>استاد:</b> ${escapeHtml(draft.professorNameCache ?? "نامشخص")}`,
-    `📝 <b>عنوان:</b> ${escapeHtml(draft.title)}`,
-    `📅 <b>مهلت تحویل:</b> ${escapeHtml(dueStr)}${!draft.hasExplicitTime && draft.dueAtUtc ? " (پیش‌فرض پایان روز)" : ""}`,
-    draft.dueAtUtc ? `⏰ <b>یادآوری خودکار:</b> ${hoursStr} ساعت قبل از مهلت` : "",
-  ];
-  if (note) {
-    lines.push("", `⚠️ <i>${escapeHtml(note)}</i>`);
-  }
-  lines.push("", "اگر تاریخ یا ساعت نیاز به تغییر دارد، مستقیم تاریخ جدید را در پاسخ بنویسید یا دکمه تایید را بزنید.");
-  return lines.filter(Boolean).join("\n");
-}
-
-async function handleActiveStateInput(params: {
-  env: Env;
-  tg: TelegramApiClient;
-  auth: AuthContext;
-  message: TelegramMessage;
-  stateType: string;
-  payloadJson: string;
-  text: string;
-}): Promise<boolean> {
-  const { env, tg, auth, message, stateType, payloadJson, text } = params;
-  const group = auth.activeGroup!;
-
-  if (stateType === "admin_add_course" || stateType === "admin_add_schedule") {
-    return handleAdminWizardInput({
-      db: env.DB,
-      tg,
-      chatId: message.chat.id,
-      messageId: message.message_id,
-      userId: auth.user.telegram_user_id,
-      stateType,
-      groupId: group.telegram_chat_id,
-      timeZone: group.timezone,
-      text,
-    });
-  }
-
-  if (stateType === "awaiting_task_text") {
-    await ConversationStateRepo.clear(env.DB, message.chat.id, auth.user.telegram_user_id);
-    await handleNaturalLanguageMessage({
-      env,
-      tg,
-      auth,
-      message,
-      text,
-      isDirectInteraction: true,
-      forceCreate: true,
-    });
-    return true;
-  }
-
-  if (stateType === "clarify_draft_date" || stateType === "confirm_draft_assignment") {
-    const draft = JSON.parse(payloadJson) as DraftAssignmentState;
-    const norm = normalizePersianText(text);
-
-    if (norm === "تایید" || norm === "بله" || norm === "اوکی" || norm === "ثبت") {
-      if (draft.dueAtUtc) {
-        await finalizeDraftAssignment(env.DB, tg, auth, message.chat.id, message.message_id, draft);
-        await ConversationStateRepo.clear(env.DB, message.chat.id, auth.user.telegram_user_id);
-        return true;
-      }
-    }
-
-    const parsedDate = parsePersianDateTime(text, draft.timezone);
-    if (!parsedDate.found || !parsedDate.dueAtUtc) {
-      await tg.sendMessage({
-        chat_id: message.chat.id,
-        text: "⚠️ هنوز تاریخ معتبری در پاسخ شما تشخیص داده نشد. لطفاً مثال «۱۰ دی ساعت ۱۸» یا «۱۴۰۵/۱۰/۱۰» را بنویسید، یا /cancel بزنید.",
-        reply_to_message_id: message.message_id,
-      });
-      return true;
-    }
-
-    draft.dueAtUtc = parsedDate.dueAtUtc;
-    draft.hasExplicitTime = parsedDate.hasExplicitTime;
-    draft.awaitingDateClarification = false;
-
-    await ConversationStateRepo.set(
-      env.DB,
-      message.chat.id,
-      auth.user.telegram_user_id,
-      "confirm_draft_assignment",
-      draft,
-      message.message_id,
-    );
-    await tg.sendMessage({
-      chat_id: message.chat.id,
-      text: formatDraftPreviewHtml(draft, parsedDate.reasonFa),
-      parse_mode: "HTML",
-      reply_to_message_id: message.message_id,
-      reply_markup: confirmDraftKeyboard(draft.token),
-    });
-    return true;
-  }
-
-  return false;
-}
-
-async function finalizeDraftAssignment(
-  db: D1Database,
-  tg: TelegramApiClient,
-  auth: AuthContext,
-  replyChatId: number,
-  replyToMessageId: number | undefined,
-  draft: DraftAssignmentState,
-): Promise<void> {
-  const assignment = await AssignmentRepo.create(db, {
-    chatId: draft.groupId,
-    courseId: draft.courseId,
-    professorId: draft.professorId,
-    recordType: draft.recordType,
-    title: draft.title,
-    description: draft.description,
-    courseNameCache: draft.courseNameCache,
-    professorNameCache: draft.professorNameCache,
-    dueAtUtc: draft.dueAtUtc,
-    hasExplicitTime: draft.hasExplicitTime,
-    timezone: draft.timezone,
-    sourceMessageId: draft.sourceMessageId,
-    sourceChatId: draft.sourceChatId,
-    sourceText: draft.sourceText,
-    reminderOffsets: draft.offsetsMinutes,
-    createdBy: auth.user.telegram_user_id,
-  });
-
-  const remCount = await ReminderRepo.createAssignmentOffsetReminders(db, assignment, draft.offsetsMinutes);
-  const dueDisplay = assignment.due_at_utc
-    ? formatJalaliDate(assignment.due_at_utc, draft.timezone, true)
-    : "ثبت‌شده (بدون ددلاین)";
-
-  await tg.sendMessage({
-    chat_id: replyChatId,
-    text: [
-      `✅ <b>رکورد #${assignment.id} با موفقیت ثبت شد!</b>`,
-      `📚 درس: ${escapeHtml(assignment.course_title || assignment.course_name_cache || "عمومی")}`,
-      `📝 عنوان: ${escapeHtml(assignment.title)}`,
-      `📅 مهلت: ${escapeHtml(dueDisplay)}`,
-      remCount > 0 ? `🔔 تعداد یادآور زمان‌بندی‌شده: <b>${toPersianDigits(remCount)}</b>` : "",
-    ]
-      .filter(Boolean)
-      .join("\n"),
-    parse_mode: "HTML",
-    reply_to_message_id: replyToMessageId,
+  await startAddTaskWizard({
+    db: env.DB,
+    tg,
+    auth,
+    chatId: message.chat.id,
+    replyToMessageId: message.message_id,
+    prefill: {
+      recordType: parsed.recordType,
+      title: parsed.title || rawText.slice(0, 100),
+      description: rawText,
+      courseId: resolvedCourse?.id ?? null,
+      courseNameCache: resolvedCourse?.title ?? parsed.courseHint,
+      professorId: parsed.professor?.id ?? resolvedCourse?.professor_id ?? null,
+      professorNameCache: parsed.professor?.name ?? resolvedCourse?.professor_name ?? parsed.professorHint,
+      sectionScope,
+      sectionId: effectiveSectionId,
+      dueAtUtc,
+      hasExplicitTime: parsed.dateResult.hasExplicitTime,
+      timezone: tz,
+      ambiguityNote: ambiguityReason,
+      sourceMessageId: message.message_id,
+      sourceChatId: message.chat.id,
+      sourceText: rawText.slice(0, 400),
+    },
   });
 }
 
@@ -997,8 +1032,7 @@ async function handleIncomingFileMessage(params: {
   captionText: string;
 }): Promise<void> {
   const { env, tg, auth, message, originUrl, captionText } = params;
-  const group = auth.activeGroup!;
-  const groupId = group.telegram_chat_id;
+  const ws = auth.workspace;
   const maxBytes = Number.parseInt(env.MAX_TELEGRAM_DOWNLOAD_BYTES || String(DEFAULT_MAX_TELEGRAM_DOWNLOAD_BYTES), 10);
 
   let fileId = "";
@@ -1026,7 +1060,6 @@ async function handleIncomingFileMessage(params: {
     return;
   }
 
-  // Validate size, extension, and MIME type strictly BEFORE dispatching
   const check = validateUploadMetadata({
     filename: originalFilename,
     mimeType,
@@ -1042,23 +1075,19 @@ async function handleIncomingFileMessage(params: {
     return;
   }
 
-  const activeState = await ConversationStateRepo.get(env.DB, message.chat.id, auth.user.telegram_user_id);
-  const inUploadWizard = activeState?.state_type === "awaiting_upload_file";
   const botUsername = await getCachedBotUsername(env.DB, tg);
   const cleanedCaption = stripBotMention(captionText, botUsername).replace(/^\/upload\b/i, "").trim();
   const hasUploadCue =
-    inUploadWizard ||
     auth.isPrivateChat ||
     /^\/upload\b/i.test(captionText) ||
     Boolean(botUsername && captionText.toLowerCase().includes(`@${botUsername.toLowerCase()}`)) ||
     Boolean(detectCategoryFromText(cleanedCaption));
 
-  // Ignore casual group photos unless captioned/cued for study repository; for documents offer quick button if uncaptioned
   if (!hasUploadCue && isPhoto) {
     return;
   }
 
-  const courses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
+  const courses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, { activeOnly: true, isWorkspaceId: true });
   let matchedCourse: CourseRecord | null = null;
   if (cleanedCaption) {
     for (const c of courses) {
@@ -1070,13 +1099,15 @@ async function handleIncomingFileMessage(params: {
   }
   const detectedCat = detectCategoryFromText(cleanedCaption);
 
-  const idempotencyKey = `${groupId}:${message.message_id}:${fileUniqueId}`;
+  const idempotencyKey = `${message.chat.id}:${message.message_id}:${fileUniqueId}`;
   const jobId = crypto.randomUUID();
 
   const { job, created } = await MaterialAndUploadRepo.createOrGetUploadJob(env.DB, {
     id: jobId,
     idempotencyKey,
-    chatId: groupId,
+    workspaceId: ws.id,
+    chatId: message.chat.id,
+    sectionId: auth.telegramSection?.id ?? auth.member.section_id ?? null,
     uploaderId: auth.user.telegram_user_id,
     uploaderName: auth.user.display_name,
     sourceMessageId: message.message_id,
@@ -1097,18 +1128,13 @@ async function handleIncomingFileMessage(params: {
     return;
   }
 
-  if (inUploadWizard) {
-    await ConversationStateRepo.clear(env.DB, message.chat.id, auth.user.telegram_user_id);
-  }
-
-  // If both course (or single general) and explicit category were detected via caption, dispatch immediately!
   if (matchedCourse && detectedCat) {
     await dispatchJobToGitHub({
       env,
       tg,
       job,
       courseTitle: matchedCourse.title,
-      timezone: group.timezone,
+      timezone: ws.timezone,
       replyChatId: message.chat.id,
       replyToMessageId: message.message_id,
       originUrl,
@@ -1116,7 +1142,6 @@ async function handleIncomingFileMessage(params: {
     return;
   }
 
-  // Uncaptioned document in group: offer explicit confirmation button first so group isn't spammed
   if (!hasUploadCue && !isPhoto) {
     await tg.sendMessage({
       chat_id: message.chat.id,
@@ -1128,7 +1153,6 @@ async function handleIncomingFileMessage(params: {
     return;
   }
 
-  // Interactive course picker (or category picker if course already matched)
   if (matchedCourse) {
     await tg.sendMessage({
       chat_id: message.chat.id,
@@ -1259,59 +1283,281 @@ async function handleCallbackQuery(
     chat: msg.chat,
     fromUser: query.from,
     defaultTimezone: env.DEFAULT_TIMEZONE || "Asia/Tehran",
+    adminUserIds: env.ADMIN_USER_IDS,
   });
 
-  if (!auth.authorized || !auth.activeGroup) {
+  if (!auth.authorized) {
     await tg.answerCallbackQuery(query.id, "⛔ شما مجوز دسترسی ندارید.", true);
     return;
   }
 
-  const group = auth.activeGroup;
-  const groupId = group.telegram_chat_id;
-  const tz = group.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const ws = auth.workspace;
+  const tz = ws.timezone || env.DEFAULT_TIMEZONE || "Asia/Tehran";
+  const botUsername = await getCachedBotUsername(env.DB, tg);
+  const viewSectionId = auth.member.section_id ?? auth.telegramSection?.id ?? null;
+  const viewSectionTitle = viewSectionId
+    ? auth.sections.find((s) => s.id === viewSectionId)?.title ?? null
+    : null;
+
+  // Section onboarding / settings pick
+  if (data.startsWith("sec:pick:")) {
+    const canChange =
+      auth.isAdmin ||
+      auth.member.section_id === null ||
+      (ws.section_change_locked === 0 && auth.member.section_locked === 0);
+    if (!canChange) {
+      await tg.answerCallbackQuery(query.id, "🔒 تغییر گروه توسط مدیر قفل شده است.", true);
+      return;
+    }
+    const sectionId = Number.parseInt(data.slice("sec:pick:".length), 10);
+    const chosen = auth.sections.find((s) => s.id === sectionId);
+    if (!chosen) {
+      await tg.answerCallbackQuery(query.id, "❌ گروه انتخاب‌شده پیدا نشد.", true);
+      return;
+    }
+    await GroupAndUserRepo.upsertWorkspaceMember(env.DB, ws.id, auth.user.telegram_user_id, {
+      sectionId: chosen.id,
+    });
+    const verified = await GroupAndUserRepo.getWorkspaceMember(env.DB, ws.id, auth.user.telegram_user_id);
+    if (!verified || verified.section_id !== chosen.id) {
+      await tg.answerCallbackQuery(query.id, "❌ خطا در ذخیره گروه کلاسی.", true);
+      return;
+    }
+    auth.member = verified;
+    await tg.answerCallbackQuery(query.id, `${chosen.title} ثبت شد!`);
+    await tg.editMessageText({
+      chat_id: msg.chat.id,
+      message_id: msg.message_id,
+      text: `✅ گروه کلاسی شما روی <b>${escapeHtml(chosen.title)}</b> ثبت شد!\n\n${buildMainMenuText(auth)}`,
+      parse_mode: "HTML",
+      reply_markup: startMenuKeyboard(auth, botUsername),
+    });
+    return;
+  }
+
+  // Toggle DM notifications
+  if (data === "cfg:toggle_dm") {
+    const next = auth.user.dm_notifications_enabled === 0;
+    const updatedUser = await GroupAndUserRepo.updateUserDmSettings(env.DB, auth.user.telegram_user_id, {
+      dmNotificationsEnabled: next,
+      dmBlocked: false,
+    });
+    auth.user = updatedUser;
+    await tg.answerCallbackQuery(query.id, next ? "یادآور خصوصی روشن شد" : "یادآور خصوصی خاموش شد");
+    await tg.editMessageText({
+      chat_id: msg.chat.id,
+      message_id: msg.message_id,
+      text: buildSettingsText(auth),
+      parse_mode: "HTML",
+      reply_markup: settingsMenuKeyboard(auth),
+    });
+    return;
+  }
+
+  // Unified Wizard callbacks
+  if (data.startsWith("wiz:")) {
+    const notice = await handleWizardCallback({
+      env,
+      tg,
+      auth,
+      chatId: msg.chat.id,
+      messageId: msg.message_id,
+      data,
+    });
+    await tg.answerCallbackQuery(query.id, notice, Boolean(notice?.startsWith("⛔")));
+    return;
+  }
+
+  // Draft assignment callbacks
+  if (data.startsWith("draft:")) {
+    const [, action, token, offsetArg] = data.split(":");
+    const notice = await renderTaskConfirmationFromDraftCallback({
+      env,
+      tg,
+      auth,
+      chatId: msg.chat.id,
+      messageId: msg.message_id,
+      action: action as "confirm" | "cancel" | "off",
+      token: token ?? "",
+      offsetArg,
+    });
+    await tg.answerCallbackQuery(query.id, notice, Boolean(notice?.startsWith("⏳")));
+    return;
+  }
 
   // Navigation menu callbacks
   if (data.startsWith("nav:")) {
     const dest = data.slice("nav:".length);
     await tg.answerCallbackQuery(query.id);
-    if (dest === "today") {
-      await tg.sendMessage({ chat_id: msg.chat.id, text: await buildDayOverview(env.DB, groupId, tz, 0), parse_mode: "HTML" });
-    } else if (dest === "tomorrow") {
-      await tg.sendMessage({ chat_id: msg.chat.id, text: await buildDayOverview(env.DB, groupId, tz, 1), parse_mode: "HTML" });
-    } else if (dest === "week") {
-      await tg.sendMessage({ chat_id: msg.chat.id, text: await buildWeeklyScheduleOverview(env.DB, groupId, tz, true), parse_mode: "HTML" });
-    } else if (dest === "deadlines") {
-      const list = await AssignmentRepo.list(env.DB, groupId, { status: "active", limit: 20 });
-      await tg.sendMessage({ chat_id: msg.chat.id, text: formatDeadlinesList(list, tz), parse_mode: "HTML" });
-    } else if (dest === "courses") {
-      const courses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
-      await tg.sendMessage({
+
+    if (dest === "home") {
+      await tg.editMessageText({
         chat_id: msg.chat.id,
-        text: courses.length ? "📚 یک درس را انتخاب کنید:" : "📚 درسی ثبت نشده است.",
-        reply_markup: courses.length ? coursesOverviewKeyboard(courses) : undefined,
+        message_id: msg.message_id,
+        text: buildMainMenuText(auth),
+        parse_mode: "HTML",
+        reply_markup: startMenuKeyboard(auth, botUsername),
+      });
+    } else if (dest === "sched_menu") {
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: `📅 <b>منوی برنامه کلاسی</b>${viewSectionTitle ? ` (${escapeHtml(viewSectionTitle)})` : ""}`,
+        parse_mode: "HTML",
+        reply_markup: scheduleMenuKeyboard(auth.isAdmin, auth.sections),
+      });
+    } else if (dest === "tasks_menu") {
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: `📝 <b>منوی تکالیف و ددلاین‌ها</b>${viewSectionTitle ? ` (${escapeHtml(viewSectionTitle)})` : ""}`,
+        parse_mode: "HTML",
+        reply_markup: tasksMenuKeyboard(),
+      });
+    } else if (dest === "settings") {
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: buildSettingsText(auth),
+        parse_mode: "HTML",
+        reply_markup: settingsMenuKeyboard(auth),
+      });
+    } else if (dest === "today" || dest === "tomorrow") {
+      const offset = dest === "today" ? 0 : 1;
+      const text = await buildDayOverview(env.DB, ws.id, tz, offset, {
+        sectionId: viewSectionId,
+        sectionTitle: viewSectionTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text,
+        parse_mode: "HTML",
+        reply_markup: scheduleMenuKeyboard(auth.isAdmin, auth.sections),
+      });
+    } else if (dest === "week" || dest === "week_all" || dest.startsWith("week_sec:")) {
+      let targetSecId: number | null = viewSectionId;
+      let targetSecTitle: string | null = viewSectionTitle;
+      if (dest === "week_all" && auth.isAdmin) {
+        targetSecId = null;
+        targetSecTitle = null;
+      } else if (dest.startsWith("week_sec:") && auth.isAdmin) {
+        targetSecId = Number.parseInt(dest.slice("week_sec:".length), 10);
+        targetSecTitle = auth.sections.find((s) => s.id === targetSecId)?.title ?? null;
+      }
+      const text = await buildWeeklyScheduleOverview(env.DB, ws.id, tz, true, {
+        sectionId: targetSecId,
+        sectionTitle: targetSecTitle,
+        viewerUserId: auth.user.telegram_user_id,
+      });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text,
+        parse_mode: "HTML",
+        reply_markup: scheduleMenuKeyboard(auth.isAdmin, auth.sections),
+      });
+    } else if (dest === "deadlines" || dest === "expired") {
+      const status = dest === "expired" ? "expired" : "active";
+      const list = await AssignmentRepo.list(env.DB, ws.id, {
+        isWorkspaceId: true,
+        status,
+        sectionId: auth.isAdmin && !viewSectionId ? null : viewSectionId,
+        viewerUserId: auth.user.telegram_user_id,
+        limit: 20,
+      });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: formatDeadlinesList(
+          list,
+          tz,
+          new Date(),
+          dest === "expired" ? "تکالیف منقضی‌شده" : "فهرست ددلاین‌ها و تکالیف فعال",
+        ),
+        parse_mode: "HTML",
+        reply_markup: tasksMenuKeyboard(),
+      });
+    } else if (dest === "new_task") {
+      await startAddTaskWizard({
+        db: env.DB,
+        tg,
+        auth,
+        chatId: msg.chat.id,
+        editMessageId: msg.message_id,
+        prefill: { guided: true, sourceMessageId: msg.message_id, sourceChatId: msg.chat.id },
+      });
+    } else if (dest === "reminders") {
+      const reminders = await ReminderRepo.listPending(env.DB, ws.id, {
+        isWorkspaceId: true,
+        sectionId: auth.isAdmin && !viewSectionId ? null : viewSectionId,
+        viewerUserId: auth.user.telegram_user_id,
+        limit: 15,
+      });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: formatReminderList(reminders, tz),
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "➕ ثبت یادآور جدید", callback_data: "nav:new_task" }], [{ text: "🔙 بازگشت به منو", callback_data: "nav:home" }]] },
+      });
+    } else if (dest === "courses") {
+      const courses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, {
+        activeOnly: true,
+        sectionId: auth.isAdmin ? null : viewSectionId,
+        isWorkspaceId: true,
+      });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: courses.length ? "🎓 <b>درس‌های شما</b>\nروی هر درس بزنید:" : "📚 هنوز درسی ثبت نشده است.",
+        parse_mode: "HTML",
+        reply_markup: courses.length
+          ? coursesOverviewKeyboard(courses)
+          : { inline_keyboard: [[{ text: "🔙 بازگشت به منو", callback_data: "nav:home" }]] },
       });
     } else if (dest === "materials") {
-      const mats = await MaterialAndUploadRepo.searchMaterials(env.DB, groupId, { limit: 10 });
-      await tg.sendMessage({
+      const mats = await MaterialAndUploadRepo.searchMaterials(env.DB, ws.id, { limit: 10, isWorkspaceId: true });
+      await tg.editMessageText({
         chat_id: msg.chat.id,
+        message_id: msg.message_id,
         text: formatMaterialsList(mats, tz, "آخرین جزوه‌ها و فایل‌های ثبت‌شده"),
         parse_mode: "HTML",
         disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [[{ text: "🔙 بازگشت به منو", callback_data: "nav:home" }]] },
+      });
+    } else if (dest === "upload_hint") {
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: "📤 <b>ارسال جزوه به مخزن گیت‌هاب</b>\n\nکافی است فایل PDF، عکس جزوه، Word یا PowerPoint را مستقیماً در همین چت ارسال کنید (ترجیحاً همراه با نام درس در کپشن).",
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "🔙 بازگشت به منو", callback_data: "nav:home" }]] },
       });
     } else if (dest === "mytasks") {
-      const tasks = await AssignmentRepo.list(env.DB, groupId, {
+      const tasks = await AssignmentRepo.list(env.DB, ws.id, {
+        isWorkspaceId: true,
         status: "active",
         createdBy: auth.isAdmin ? undefined : auth.user.telegram_user_id,
+        viewerUserId: auth.user.telegram_user_id,
         limit: 10,
       });
-      await tg.sendMessage({
+      await tg.editMessageText({
         chat_id: msg.chat.id,
+        message_id: msg.message_id,
         text: tasks.length ? formatDeadlinesList(tasks, tz) : "📝 تکلیف فعالی ثبت نشده است.",
         parse_mode: "HTML",
-        reply_markup: tasks.length ? myTasksKeyboard(tasks) : undefined,
+        reply_markup: myTasksKeyboard(tasks),
       });
     } else if (dest === "help") {
-      await tg.sendMessage({ chat_id: msg.chat.id, text: buildHelpMessage(), parse_mode: "HTML" });
+      await tg.editMessageText({
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        text: buildHelpMessage(auth.isAdmin),
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "🔙 بازگشت به منو", callback_data: "nav:home" }]] },
+      });
     }
     return;
   }
@@ -1321,13 +1567,15 @@ async function handleCallbackQuery(
     await tg.answerCallbackQuery(query.id);
     const [, action, idStr] = data.split(":");
     const courseId = Number.parseInt(idStr ?? "", 10);
-    const course = await CourseAndProfessorRepo.getCourseById(env.DB, groupId, courseId);
+    const course = await CourseAndProfessorRepo.getCourseById(env.DB, ws.id, courseId, true);
     if (!course) return;
 
     if (action === "info") {
-      const schedules = (await ScheduleRepo.list(env.DB, groupId)).filter((s) => s.course_id === courseId);
+      const schedules = (await ScheduleRepo.list(env.DB, ws.id, { sectionId: auth.isAdmin ? null : viewSectionId, isWorkspaceId: true })).filter(
+        (s) => s.course_id === courseId,
+      );
       const schedLines = schedules.map(
-        (s) => `• ${PERSIAN_WEEKDAYS[s.weekday]} ${toPersianDigits(s.start_time)}–${toPersianDigits(s.end_time)}${s.location ? ` (${escapeHtml(s.location)})` : ""}`,
+        (s) => `• [${escapeHtml(s.section_title ?? "مشترک")}] ${PERSIAN_WEEKDAYS[s.weekday]} ${toPersianDigits(s.start_time)}–${toPersianDigits(s.end_time)}`,
       );
       await tg.editMessageText({
         chat_id: msg.chat.id,
@@ -1343,7 +1591,7 @@ async function handleCallbackQuery(
         reply_markup: courseDetailKeyboard(courseId),
       });
     } else if (action === "mats") {
-      const mats = await MaterialAndUploadRepo.searchMaterials(env.DB, groupId, { courseId, limit: 15 });
+      const mats = await MaterialAndUploadRepo.searchMaterials(env.DB, ws.id, { courseId, limit: 15, isWorkspaceId: true });
       await tg.sendMessage({
         chat_id: msg.chat.id,
         text: formatMaterialsList(mats, tz, `فایل‌های درس ${course.title}`),
@@ -1351,7 +1599,14 @@ async function handleCallbackQuery(
         disable_web_page_preview: true,
       });
     } else if (action === "tasks") {
-      const tasks = await AssignmentRepo.list(env.DB, groupId, { courseId, status: "active", limit: 15 });
+      const tasks = await AssignmentRepo.list(env.DB, ws.id, {
+        isWorkspaceId: true,
+        courseId,
+        sectionId: auth.isAdmin ? null : viewSectionId,
+        viewerUserId: auth.user.telegram_user_id,
+        status: "active",
+        limit: 15,
+      });
       await tg.sendMessage({
         chat_id: msg.chat.id,
         text: formatDeadlinesList(tasks, tz),
@@ -1361,55 +1616,11 @@ async function handleCallbackQuery(
     return;
   }
 
-  // Draft assignment confirmation callbacks
-  if (data.startsWith("draft:")) {
-    const [, action, token, offsetArg] = data.split(":");
-    const state = await ConversationStateRepo.get(env.DB, msg.chat.id, auth.user.telegram_user_id);
-    if (!state || state.state_type !== "confirm_draft_assignment") {
-      await tg.answerCallbackQuery(query.id, "⏳ این پیش‌نویس منقضی شده یا متعلق به شما نیست.", true);
-      return;
-    }
-    const draft = JSON.parse(state.payload_json) as DraftAssignmentState;
-    if (draft.token !== token) {
-      await tg.answerCallbackQuery(query.id, "⏳ پیش‌نویس نامعتبر است.", true);
-      return;
-    }
-
-    if (action === "cancel") {
-      await ConversationStateRepo.clear(env.DB, msg.chat.id, auth.user.telegram_user_id);
-      await tg.answerCallbackQuery(query.id, "لغو شد");
-      await tg.editMessageText({ chat_id: msg.chat.id, message_id: msg.message_id, text: "❌ ثبت تکلیف لغو شد." });
-      return;
-    }
-
-    if (action === "off" && offsetArg) {
-      draft.offsetsMinutes = offsetArg.split(",").map((x) => Number.parseInt(x, 10)).filter((n) => n > 0);
-      await ConversationStateRepo.set(env.DB, msg.chat.id, auth.user.telegram_user_id, "confirm_draft_assignment", draft, msg.message_id);
-      await tg.answerCallbackQuery(query.id, "یادآورها به‌روزرسانی شد");
-      await tg.editMessageText({
-        chat_id: msg.chat.id,
-        message_id: msg.message_id,
-        text: formatDraftPreviewHtml(draft),
-        parse_mode: "HTML",
-        reply_markup: confirmDraftKeyboard(token),
-      });
-      return;
-    }
-
-    if (action === "confirm") {
-      await ConversationStateRepo.clear(env.DB, msg.chat.id, auth.user.telegram_user_id);
-      await tg.answerCallbackQuery(query.id, "ثبت شد!");
-      await tg.editMessageText({ chat_id: msg.chat.id, message_id: msg.message_id, text: "✅ تایید شد؛ در حال ذخیره..." });
-      await finalizeDraftAssignment(env.DB, tg, auth, msg.chat.id, undefined, draft);
-      return;
-    }
-  }
-
   // Task completion/cancel callbacks
   if (data.startsWith("task:")) {
     const [, action, idStr] = data.split(":");
     const id = Number.parseInt(idStr ?? "", 10);
-    const item = await AssignmentRepo.getById(env.DB, groupId, id);
+    const item = await AssignmentRepo.getById(env.DB, ws.id, id, true);
     if (!item) {
       await tg.answerCallbackQuery(query.id, "رکورد پیدا نشد", true);
       return;
@@ -1419,7 +1630,7 @@ async function handleCallbackQuery(
       return;
     }
     const newStatus = action === "done" ? "completed" : "canceled";
-    await AssignmentRepo.updateStatus(env.DB, groupId, id, newStatus);
+    await AssignmentRepo.updateStatus(env.DB, ws.id, id, newStatus, true);
     await ReminderRepo.cancelPendingForAssignment(env.DB, id);
     await tg.answerCallbackQuery(query.id, newStatus === "completed" ? "انجام شد" : "لغو شد");
     await tg.sendMessage({
@@ -1434,7 +1645,7 @@ async function handleCallbackQuery(
   if (data.startsWith("up:")) {
     const [, action, jobId, arg] = data.split(":");
     const job = await MaterialAndUploadRepo.getUploadJobById(env.DB, jobId ?? "");
-    if (!job || job.chat_id !== groupId) {
+    if (!job || job.workspace_id !== ws.id) {
       await tg.answerCallbackQuery(query.id, "درخواست آپلود پیدا نشد", true);
       return;
     }
@@ -1451,7 +1662,7 @@ async function handleCallbackQuery(
     }
 
     if (action === "start") {
-      const courses = await CourseAndProfessorRepo.listCourses(env.DB, groupId);
+      const courses = await CourseAndProfessorRepo.listCourses(env.DB, ws.id, { activeOnly: true, isWorkspaceId: true });
       await tg.answerCallbackQuery(query.id);
       await tg.editMessageText({
         chat_id: msg.chat.id,
@@ -1465,7 +1676,7 @@ async function handleCallbackQuery(
 
     if (action === "course") {
       const courseId = Number.parseInt(arg ?? "0", 10);
-      const course = courseId > 0 ? await CourseAndProfessorRepo.getCourseById(env.DB, groupId, courseId) : null;
+      const course = courseId > 0 ? await CourseAndProfessorRepo.getCourseById(env.DB, ws.id, courseId, true) : null;
       await MaterialAndUploadRepo.updateUploadJob(env.DB, job.id, {
         courseId: course?.id ?? null,
         courseSlug: course?.slug ?? "general",
@@ -1487,7 +1698,7 @@ async function handleCallbackQuery(
       const freshJob = await MaterialAndUploadRepo.getUploadJobById(env.DB, job.id);
       if (!freshJob) return;
       const course = freshJob.course_id
-        ? await CourseAndProfessorRepo.getCourseById(env.DB, groupId, freshJob.course_id)
+        ? await CourseAndProfessorRepo.getCourseById(env.DB, ws.id, freshJob.course_id, true)
         : null;
       await tg.answerCallbackQuery(query.id, "در صف گیت‌هاب قرار گرفت");
       await dispatchJobToGitHub({
@@ -1540,46 +1751,11 @@ function formatMaterialsList(materials: MaterialRecord[], tz: string, heading: s
 
 function extractSearchTerm(normText: string): string {
   const stopWords = new Set([
-    "استاد",
-    "دکتر",
-    "درس",
-    "کلاس",
-    "جزوه",
-    "فایل",
-    "تکلیف",
-    "تمرین",
-    "اطلاعیه",
-    "پروژه",
-    "جلسه",
-    "قبل",
-    "قبلی",
-    "رو",
-    "را",
-    "برام",
-    "پیدا",
-    "کن",
-    "بده",
-    "نشون",
-    "چی",
-    "چیه",
-    "بود",
-    "چه",
-    "کیه",
-    "کدومه",
-    "چیا",
-    "هستن",
-    "که",
-    "گذاشت",
-    "فرستاد",
-    "فرستاده",
-    "داده",
-    "گفته",
-    "برای",
-    "آخرین",
-    "اخرین",
-    "ددلاین",
-    "آماده",
-    "کنیم",
+    "استاد", "دکتر", "درس", "کلاس", "جزوه", "فایل", "تکلیف", "تکالیف", "تمرین",
+    "اطلاعیه", "پروژه", "جلسه", "قبل", "قبلی", "رو", "را", "برام", "پیدا", "کن",
+    "بده", "نشون", "چی", "چیه", "بود", "چه", "کیه", "کدومه", "چیا", "هستن", "که",
+    "گذاشت", "فرستاد", "فرستاده", "داده", "گفته", "برای", "آخرین", "اخرین",
+    "ددلاین", "آماده", "کنیم", "ما", "گروه", "داریم",
   ]);
 
   const tokens = normalizePersianText(normText)
@@ -1623,44 +1799,28 @@ async function getCachedBotUsername(db: D1Database, tg: TelegramApiClient): Prom
   return null;
 }
 
-function buildUnauthorizedMessage(reason: AuthContext["reason"], chatType: string): string {
-  if (reason === "banned") {
-    return "⛔ دسترسی شما در این گروه مسدود شده است.";
-  }
-  if (chatType === "private") {
-    return "ℹ️ این ربات مخصوص اعضای گروه درسی دانشگاهی است.\nابتدا ربات را به گروه درسی اضافه کنید تا مدیر گروه دستور <code>/setup</code> را در گروه اجرا کند.";
-  }
-  return "ℹ️ این گروه هنوز برای دستیار آموزشی فعال نشده است.\nلطفاً یکی از مدیران گروه دستور <code>/setup</code> را ارسال کند.";
-}
-
-function buildHelpMessage(): string {
-  return [
-    "📖 <b>راهنمای دستیار آموزشی کلاس</b>",
+function buildHelpMessage(isAdmin: boolean): string {
+  const lines = [
+    "📖 <b>راهنمای دستیار درسی</b>",
     "",
-    "<b>📅 برنامه کلاسی و ددلاین‌ها:</b>",
+    "• برای باز کردن منو، دستور /start یا کلمه <b>گومبا</b> را بفرستید.",
+    "• برای تنظیم گروه کلاسی (گروه ۱ یا ۲) و یادآور خصوصی، وارد <b>⚙️ تنظیمات</b> (/settings) شوید.",
+    "",
+    "<b>📅 برنامه و ددلاین‌ها:</b>",
     "• /today — کلاس‌ها و کارهای امروز",
     "• /tomorrow — برنامه فردا",
-    "• /week — برنامه هفتگی + ددلاین‌های هفته",
-    "• /schedule — برنامه کامل کلاس‌ها",
-    "• /courses — لیست درس‌ها و اساتید",
-    "• /deadlines — فهرست ددلاین‌های فعال",
+    "• /week — برنامه هفتگی گروه شما",
+    "• /courses — لیست درس‌ها",
+    "• /deadlines — فهرست تکالیف و ددلاین‌ها",
     "",
-    "<b>📝 تکالیف و یادآوری‌ها:</b>",
-    "• /task — ثبت تکلیف یا اطلاعیه جدید",
-    "• /remind — ثبت یادآور جدید",
-    "• /mytasks — مدیریت، تکمیل یا لغو تکالیف و یادآورها",
-    "• /cancel — لغو عملیات فعلی یا <code>/cancel شناسه</code>",
-    "",
-    "<b>📁 جزوه‌ها و منابع درسی (گیت‌هاب):</b>",
-    "• /materials — مشاهده یا جست‌وجوی فایل‌ها (<code>/materials گرامر</code>)",
-    "• /upload — راهنما و شروع ارسال جزوه/عکس به مخزن گیت‌هاب",
-    "• /ask — پرسش به زبان طبیعی (یا منشن ربات در گروه)",
-    "",
-    "<b>💬 نمونه‌های گفت‌وگوی طبیعی فارسی:</b>",
-    "• «استاد احمدی گفته تمرین صفحه ۲۵ رو تا هفته آینده تحویل بدید.»",
-    "• «استاد گفت پروژه رو تا پنج‌شنبه ۱۰ دی ارسال کنیم.»",
-    "• «تکلیف درس متن پایه چی بود؟»",
-    "• «جزوه گرامر رو برام پیدا کن.»",
-    "• «امروز چه کلاس‌هایی داریم؟»",
-  ].join("\n");
+    "<b>📝 تکالیف و جزوه‌ها:</b>",
+    "• /task — ثبت مرحله‌به‌مرحله تکلیف و یادآوری (۷۲ و ۲۴ ساعت قبل)",
+    "• /mytasks — مدیریت یا تکمیل تکالیف",
+    "• /materials — جست‌وجوی جزوه‌های گیت‌هاب",
+    "• /cancel یا <b>انصراف</b> — لغو عملیات جاری",
+  ];
+  if (isAdmin) {
+    lines.push("", "<b>🛠 مدیریت:</b>", "• /admin — پنل مدیریت، ثبت درس مرحله‌ای و تنظیم گروه‌ها", "• /setup — اتصال گروه تلگرام به محیط درسی");
+  }
+  return lines.join("\n");
 }

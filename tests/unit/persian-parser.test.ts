@@ -1,11 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { parsePersianDateTime, parsePersianIntent } from "../../src/nlp/persian-parser";
-import type { CourseRecord, ProfessorRecord } from "../../src/types";
+import { detectSectionReference, parsePersianDateTime, parsePersianIntent } from "../../src/nlp/persian-parser";
+import type { AcademicSectionRecord, CourseRecord, ProfessorRecord } from "../../src/types";
+
+const mockSections: AcademicSectionRecord[] = [
+  {
+    id: 1,
+    workspace_id: 1,
+    code: "section_1",
+    title: "گروه ۱",
+    sort_order: 1,
+    telegram_chat_id: null,
+    is_active: 1,
+    created_at: "2026-12-01T00:00:00.000Z",
+    updated_at: "2026-12-01T00:00:00.000Z",
+  },
+  {
+    id: 2,
+    workspace_id: 1,
+    code: "section_2",
+    title: "گروه ۲",
+    sort_order: 2,
+    telegram_chat_id: null,
+    is_active: 1,
+    created_at: "2026-12-01T00:00:00.000Z",
+    updated_at: "2026-12-01T00:00:00.000Z",
+  },
+];
 
 const mockCourses: CourseRecord[] = [
   {
     id: 1,
+    workspace_id: 1,
     chat_id: -1001,
+    section_id: null,
     code: "FR101",
     slug: "basic-text",
     title: "متن پایه",
@@ -21,7 +48,9 @@ const mockCourses: CourseRecord[] = [
   },
   {
     id: 2,
+    workspace_id: 1,
     chat_id: -1001,
+    section_id: null,
     code: "FR102",
     slug: "grammar",
     title: "گرامر",
@@ -40,6 +69,7 @@ const mockCourses: CourseRecord[] = [
 const mockProfessors: ProfessorRecord[] = [
   {
     id: 10,
+    workspace_id: 1,
     chat_id: -1001,
     name: "دکتر احمدی",
     normalized_name: "احمدی",
@@ -116,5 +146,35 @@ describe("Persian NL & Jalali Date Parser", () => {
     });
     expect(q4.type).toBe("material_search");
     expect(q4.uploaderHint).toBe("محمد");
+
+    const q5 = parsePersianIntent("تکالیف ما چیه؟", {
+      courses: mockCourses,
+      professors: mockProfessors,
+      sections: mockSections,
+      now: fixedNow,
+    });
+    expect(q5.type).toBe("retrieval_query");
+
+    const q6 = parsePersianIntent("می‌خوام درس جدید اضافه کنم", {
+      courses: mockCourses,
+      professors: mockProfessors,
+      sections: mockSections,
+      now: fixedNow,
+    });
+    expect(q6.type).toBe("create_course_wizard");
+  });
+
+  it("detects Group 1, Group 2, and shared section references accurately", () => {
+    const s1 = detectSectionReference("برای گروه ۱ تمرین صفحه ۱۰", mockSections);
+    expect(s1.scope).toBe("section");
+    expect(s1.section?.code).toBe("section_1");
+
+    const s2 = detectSectionReference("درس متن پایه گروه ۲", mockSections);
+    expect(s2.scope).toBe("section");
+    expect(s2.section?.code).toBe("section_2");
+
+    const shared = detectSectionReference("برای هر دو گروه امتحان میان‌ترم", mockSections);
+    expect(shared.scope).toBe("shared");
+    expect(shared.section).toBeNull();
   });
 });

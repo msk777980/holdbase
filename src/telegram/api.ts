@@ -16,6 +16,12 @@ export interface TelegramChatMember {
   user: TelegramUser;
 }
 
+export interface TelegramBotUser extends TelegramUser {
+  can_join_groups?: boolean;
+  can_read_all_group_messages?: boolean;
+  supports_inline_queries?: boolean;
+}
+
 export interface TelegramApiResult<T> {
   ok: boolean;
   result?: T;
@@ -48,8 +54,8 @@ export class TelegramApiClient {
     return data;
   }
 
-  async getMe(): Promise<TelegramUser | null> {
-    const res = await this.call<TelegramUser>("getMe");
+  async getMe(): Promise<TelegramBotUser | null> {
+    const res = await this.call<TelegramBotUser>("getMe");
     return res.ok ? (res.result ?? null) : null;
   }
 

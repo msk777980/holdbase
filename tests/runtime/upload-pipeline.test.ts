@@ -16,11 +16,14 @@ function webhookRequest(body: unknown): Request {
 describe("GitHub Actions metadata-only dispatch & authenticated D1 upload callback", () => {
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM materials; DELETE FROM upload_jobs; DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM courses; DELETE FROM professors; DELETE FROM group_members; DELETE FROM groups; DELETE FROM users; DELETE FROM bot_config;",
+      "DELETE FROM materials; DELETE FROM upload_jobs; DELETE FROM processed_updates; DELETE FROM conversation_states; DELETE FROM rate_limits; DELETE FROM class_schedules; DELETE FROM courses; DELETE FROM professors; DELETE FROM workspace_members; DELETE FROM academic_sections; DELETE FROM group_members; DELETE FROM groups; DELETE FROM workspaces; DELETE FROM users; DELETE FROM bot_config;",
     );
     const now = new Date().toISOString();
     await env.DB.prepare(
-      "INSERT INTO groups (telegram_chat_id, title, chat_type, timezone, language, is_authorized, default_reminder_offsets_json, class_reminder_minutes, settings_json, created_at, updated_at) VALUES (-100300, 'French Group', 'supergroup', 'Asia/Tehran', 'fa', 1, '[4320,1440]', 30, '{}', ?, ?)",
+      "INSERT INTO workspaces (id, slug, title, timezone, language, default_reminder_offsets_json, class_reminder_minutes, section_change_locked, allow_private_registration, primary_telegram_chat_id, created_at, updated_at) VALUES (1, 'french-ws', 'French Group', 'Asia/Tehran', 'fa', '[4320,1440]', 30, 0, 0, -100300, ?, ?)",
+    ).bind(now, now).run();
+    await env.DB.prepare(
+      "INSERT INTO groups (telegram_chat_id, title, chat_type, timezone, language, is_authorized, default_reminder_offsets_json, class_reminder_minutes, settings_json, workspace_id, created_at, updated_at) VALUES (-100300, 'French Group', 'supergroup', 'Asia/Tehran', 'fa', 1, '[4320,1440]', 30, '{}', 1, ?, ?)",
     ).bind(now, now).run();
     await env.DB.prepare(
       "INSERT INTO users (telegram_user_id, username, first_name, last_name, display_name, language, created_at, updated_at) VALUES (701, 'mohammad', 'محمد', NULL, 'محمد', 'fa', ?, ?)",
@@ -29,7 +32,7 @@ describe("GitHub Actions metadata-only dispatch & authenticated D1 upload callba
       "INSERT INTO group_members (chat_id, user_id, role, is_verified, added_by, created_at, updated_at) VALUES (-100300, 701, 'student', 1, 701, ?, ?)",
     ).bind(now, now).run();
     await env.DB.prepare(
-      "INSERT INTO courses (id, chat_id, code, slug, title, normalized_title, aliases_json, professor_id, notes, is_active, created_by, created_at, updated_at) VALUES (1, -100300, 'FR', 'grammar', 'گرامر', 'گرامر', '[]', NULL, NULL, 1, 701, ?, ?)",
+      "INSERT INTO courses (id, workspace_id, chat_id, section_id, code, slug, title, normalized_title, aliases_json, professor_id, notes, is_active, created_by, created_at, updated_at) VALUES (1, 1, -100300, NULL, 'FR', 'grammar', 'گرامر', 'گرامر', '[]', NULL, NULL, 1, 701, ?, ?)",
     ).bind(now, now).run();
     await env.DB.prepare(
       "INSERT INTO bot_config (key, value, updated_at) VALUES ('bot_username', 'study_test_bot', ?)",
