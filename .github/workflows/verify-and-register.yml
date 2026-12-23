@@ -19,8 +19,12 @@ jobs:
           WORKER_URL: ${{ github.event.inputs.worker_url }}
         run: |
           echo "--- Checking /health ---"
-          curl -fsS "${WORKER_URL}/health"
+          HEALTH_STATUS=$(curl -sS -D /tmp/health.hdr -o /tmp/health.body -w "%{http_code}" "${WORKER_URL}/health")
+          echo "HTTP status: ${HEALTH_STATUS}"
+          cat /tmp/health.hdr
+          cat /tmp/health.body
           echo ""
+          test "${HEALTH_STATUS}" = "200"
           echo "--- Checking webhook rejects unauthenticated POST ---"
           STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${WORKER_URL}/telegram/webhook" -H "Content-Type: application/json" -d '{"update_id":1}')
           echo "Unauthenticated webhook HTTP status: ${STATUS}"
