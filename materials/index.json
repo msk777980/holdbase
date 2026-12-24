@@ -1,7 +1,29 @@
 {
   "version": 1,
-  "updated_at": null,
+  "updated_at": "2026-12-24T19:24:24.807Z",
   "repository": "msk777980/holdbase",
   "branch": "main",
-  "items": []
+  "items": [
+    {
+      "id": "ac2d5835-cb4d-40a2-9b28-2eedfc88d784",
+      "chat_id": 640422972,
+      "course_id": 1,
+      "course_slug": "mtn-payh",
+      "course_title": "متن پایه",
+      "category_slug": "notes",
+      "category_label": "جزوه",
+      "title": "تصویر تست",
+      "description": "تصویر تست",
+      "original_filename": "note_66.jpg",
+      "sanitized_filename": "2026-12-24_8f7680b2_note_66.jpg",
+      "mime_type": "image/jpeg",
+      "file_size": 66990,
+      "sha256": "8f7680b2264ba98869186d6f9907e62cde34edac443f136b979276a013fbca20",
+      "github_path": "materials/mtn-payh/notes/2026-12-24_8f7680b2_note_66.jpg",
+      "github_url": "https://github.com/msk777980/holdbase/blob/main/materials/mtn-payh/notes/2026-12-24_8f7680b2_note_66.jpg",
+      "uploader_id": 640422972,
+      "uploader_name": "mohammad",
+      "uploaded_at": "2026-12-24T19:24:24.807Z"
+    }
+  ]
 }
